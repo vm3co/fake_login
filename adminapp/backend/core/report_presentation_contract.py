@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping
 
 
@@ -106,6 +106,8 @@ class ParsedReport:
     values: Mapping[str, SourceValue]
     missing_items: tuple[MissingItem, ...]
     contract_version: int = CONTRACT_VERSION
+    mail_rows: tuple[tuple[SourceValue, ...], ...] = ()
+    source_locations: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
