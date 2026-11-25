@@ -19,6 +19,7 @@ from PIL import Image, UnidentifiedImageError
 from backend.core.report_presentation_contract import (
     DEFAULT_LIMITS, Limits, MissingItem, ParsedReport, SourceValue,
 )
+from backend.core.report_docx_results import extract_statistics, extract_figures, ResultResourceLimit
 
 
 WORD = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -255,7 +256,7 @@ def _table_context(table):
     return ''
 
 
-def parse_docx(data: bytes, limits: Limits = DEFAULT_LIMITS) -> ParsedReport:
+def parse_docx(data: bytes, limits: Limits = DEFAULT_LIMITS, *, include_results: bool = False) -> ParsedReport:
     try:
         _preflight(data, limits)
         document = Document(BytesIO(data))
@@ -376,10 +377,25 @@ def parse_docx(data: bytes, limits: Limits = DEFAULT_LIMITS) -> ParsedReport:
                 missing.append(MissingItem('mail_rows', 'not_found'))
         else:
             missing.append(MissingItem('mail_rows', reason))
+        people_rates, message_rates, figures = {}, {}, {}
+        if include_results:
+            people_rates, message_rates, result_missing, result_locations = extract_statistics(document, limits)
+            missing.extend(result_missing)
+            locations.update(result_locations)
+            figures, figure_missing, figure_locations = extract_figures(document, limits)
+            missing.extend(figure_missing)
+            locations.update(figure_locations)
         return ParsedReport(hashlib.sha256(data).hexdigest(), str(uuid4()), values,
-                            tuple(missing), mail_rows=tuple(mail_rows), source_locations=locations)
+                            tuple(missing), mail_rows=tuple(mail_rows), source_locations=locations,
+                            people_rates=people_rates, message_rates=message_rates, figures=figures)
     except DocumentError:
         raise
+    except ResultResourceLimit:
+        raise DocumentError('resource_limit') from None
     except (BadZipFile, LargeZipFile, DefusedXmlException, OSError, ValueError, KeyError, RuntimeError,
             IndexError, TypeError, SafeET.ParseError, OpcError, XMLSyntaxError, NotImplementedError):
         raise DocumentError('corrupt_document') from None
+
+
+def parse_report_docx(data: bytes, limits: Limits = DEFAULT_LIMITS) -> ParsedReport:
+    return parse_docx(data, limits, include_results=True)

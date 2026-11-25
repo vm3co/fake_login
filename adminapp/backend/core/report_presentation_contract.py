@@ -100,6 +100,24 @@ class SourceValue:
 
 
 @dataclass(frozen=True)
+class SourceRate:
+    percentage: SourceValue
+    numerator: SourceValue
+    denominator: SourceValue
+
+
+@dataclass(frozen=True)
+class SourceFigure:
+    content: bytes
+    format: str
+    width: int
+    height: int
+    sha256: str
+    source_part: str
+    relationship_id: str
+
+
+@dataclass(frozen=True)
 class ParsedReport:
     source_sha256: str
     parse_revision: str
@@ -108,6 +126,9 @@ class ParsedReport:
     contract_version: int = CONTRACT_VERSION
     mail_rows: tuple[tuple[SourceValue, ...], ...] = ()
     source_locations: Mapping[str, str] = field(default_factory=dict)
+    people_rates: Mapping[str, SourceRate] = field(default_factory=dict)
+    message_rates: Mapping[str, SourceRate] = field(default_factory=dict)
+    figures: Mapping[int, SourceFigure] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
