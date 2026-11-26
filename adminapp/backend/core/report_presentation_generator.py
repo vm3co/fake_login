@@ -307,7 +307,7 @@ def _relationship_part(part):
     return posixpath.join(posixpath.dirname(part), '_rels', posixpath.basename(part) + '.rels')
 
 
-def _validate_package(content):
+def _validate_package(content, expected_slides=29):
     with ZipFile(BytesIO(content)) as archive:
         names = set(archive.namelist())
         if archive.testzip() is not None:
@@ -327,13 +327,23 @@ def _validate_package(content):
                         resolved = target.lstrip('/')
                     if resolved not in names:
                         raise PresentationGenerationError('invalid_output')
-        if len(Presentation(BytesIO(content)).slides) != 29:
+        if len(Presentation(BytesIO(content)).slides) != expected_slides:
             raise PresentationGenerationError('invalid_output')
 
 
 def generate_fixed_presentation(
     report: ParsedReport, confirmation: MissingConfirmation | None = None,
 ) -> GeneratedPresentation:
+    return _generate_presentation(report, confirmation, include_mail=False)
+
+
+def generate_presentation(
+    report: ParsedReport, confirmation: MissingConfirmation | None = None,
+) -> GeneratedPresentation:
+    return _generate_presentation(report, confirmation, include_mail=True)
+
+
+def _generate_presentation(report, confirmation, *, include_mail):
     _validate_report(report)
     require_confirmation(report, confirmation)
     template, manifest = load_template()
@@ -341,6 +351,15 @@ def generate_fixed_presentation(
     _fill_text(presentation, manifest, report)
     _check_layout(presentation, manifest)
     _replace_figures(presentation, manifest, report)
+    mail_parts = set()
+    extra_slides = 0
+    if include_mail:
+        from backend.core.report_presentation_mail import (
+            fill_mail_slides, update_slide_numbers, update_application_properties,
+        )
+        slide, shape = _target(presentation, manifest['roles']['mail_list'])
+        mail_parts, extra_slides = fill_mail_slides(presentation, slide, shape, report)
+        mail_parts.update(update_slide_numbers(presentation))
     stream = BytesIO()
     presentation.save(stream)
     output = BytesIO()
@@ -349,15 +368,22 @@ def generate_fixed_presentation(
     changed.update(picture_parts)
     changed.update(_relationship_part(part) for part in picture_parts)
     changed.add('[Content_Types].xml')
+    if include_mail:
+        changed.update(mail_parts)
+        changed.update(_relationship_part(part) for part in mail_parts)
+        changed.update(('ppt/presentation.xml', 'ppt/_rels/presentation.xml.rels', 'docProps/app.xml'))
     with ZipFile(BytesIO(template)) as original, ZipFile(BytesIO(stream.getvalue())) as edited:
         with ZipFile(output, 'w', ZIP_DEFLATED) as archive:
             for item in original.infolist():
                 if item.filename not in edited.namelist() and item.filename.startswith('ppt/media/'):
                     continue
                 use_edited = item.filename in changed or item.filename.startswith('ppt/media/')
-                archive.writestr(item, edited.read(item.filename) if use_edited else original.read(item))
+                data = edited.read(item.filename) if use_edited else original.read(item)
+                if include_mail and item.filename == 'docProps/app.xml':
+                    data = update_application_properties(data, extra_slides)
+                archive.writestr(item, data)
             for name in set(edited.namelist()) - set(original.namelist()):
                 archive.writestr(name, edited.read(name))
     content = output.getvalue()
-    _validate_package(content)
-    return GeneratedPresentation(content, report.missing_items, manifest['template_version'])
+    _validate_package(content, 29 + extra_slides)
+    return GeneratedPresentation(content, report.missing_items, manifest['template_version'], intermediate=not include_mail)
