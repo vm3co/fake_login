@@ -58,6 +58,7 @@ services:
       - ./adminapp/backend/certs:/app/backend/certs
       # 保留 AI 生成日誌
       - ./adminapp/ai_logs:/app/ai_logs
+      - report_presentations_data:/var/lib/report-presentations
     depends_on:
       postgres-db:
         condition: service_healthy
@@ -74,6 +75,7 @@ services:
       - LITELLM_SERVER_IP=${LITELLM_SERVER_IP}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - REPORT_STORAGE_ROOT=/var/lib/report-presentations
 
   # =========================================
   # 快取服務 (Redis)
@@ -115,3 +117,4 @@ volumes:
   pgdata: # 定義這個共用卷
   redis_data:
   templates_data:
+  report_presentations_data:

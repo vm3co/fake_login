@@ -1,0 +1,124 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from uuid import uuid4
+
+from backend.services.report_private_files import PrivateFiles, StorageError
+
+
+class PrivateFileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / 'reports'
+        self.files = PrivateFiles(self.root)
+        self.identifier = str(uuid4())
+        self.files.create(self.identifier)
+
+    def tearDown(self):
+        self.files.close()
+        self.temp.cleanup()
+
+    def test_private_atomic_write_and_hash(self):
+        lease = self.files.lock(self.identifier)
+        try:
+            lease.write('artifact.part', b'private')
+            self.assertFalse((self.root / self.identifier / 'artifact.pptx').exists())
+            lease.publish()
+            self.assertEqual(lease.digest('artifact.pptx')[0], 7)
+            self.assertEqual((self.root / self.identifier / 'artifact.pptx').stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.files.usage(), 7)
+        finally:
+            lease.close()
+
+    def test_reader_lock_prevents_cleanup(self):
+        lease = self.files.lock(self.identifier, shared=True)
+        try:
+            with self.assertRaises(BlockingIOError):
+                self.files.lock(self.identifier)
+        finally:
+            lease.close()
+        lease = self.files.lock(self.identifier)
+        lease.remove()
+        lease.close()
+        self.assertFalse((self.root / self.identifier).exists())
+
+    def test_paths_and_symlinks_rejected(self):
+        with self.assertRaises(StorageError):
+            self.files.lock('../other')
+        outside = Path(self.temp.name) / 'outside'
+        outside.write_bytes(b'secret')
+        (self.root / self.identifier / 'source.docx').symlink_to(outside)
+        lease = self.files.lock(self.identifier)
+        try:
+            with self.assertRaises(OSError):
+                lease.open('source.docx')
+            with self.assertRaises(StorageError):
+                lease.remove()
+        finally:
+            lease.close()
+        self.assertEqual(outside.read_bytes(), b'secret')
+
+    def test_root_symlink_rejected(self):
+        alias = Path(self.temp.name) / 'alias'
+        alias.symlink_to(self.root)
+        with self.assertRaises(OSError):
+            PrivateFiles(alias)
+
+    def test_insecure_root_and_unknown_files_rejected(self):
+        unsafe = Path(self.temp.name) / 'unsafe'
+        unsafe.mkdir(mode=0o755)
+        with self.assertRaises(StorageError):
+            PrivateFiles(unsafe)
+        (self.root / self.identifier / 'unexpected').write_bytes(b'keep')
+        with self.assertRaises(StorageError):
+            self.files.usage()
+
+    def test_shared_lock_is_enforced_between_processes(self):
+        handle = self.files.lock(self.identifier, shared=True)
+        try:
+            code = (
+                'import fcntl,os,sys; '
+                'descriptor=os.open(sys.argv[1],os.O_RDWR); '
+                'fcntl.flock(descriptor,fcntl.LOCK_EX|fcntl.LOCK_NB)'
+            )
+            result = subprocess.run([sys.executable, '-c', code,
+                                     str(self.root / self.identifier / '.lease.lock')], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'BlockingIOError', result.stderr)
+        finally:
+            handle.close()
+
+    def test_hardlink_and_insecure_lock_rejected(self):
+        outside = Path(self.temp.name) / 'outside'
+        outside.write_bytes(b'private')
+        os.link(outside, self.root / self.identifier / 'source.docx')
+        handle = self.files.lock(self.identifier)
+        try:
+            with self.assertRaises(StorageError):
+                handle.open('source.docx')
+        finally:
+            handle.close()
+        (self.root / self.identifier / '.lease.lock').chmod(0o644)
+        with self.assertRaises(StorageError):
+            self.files.lock(self.identifier)
+
+    def test_fifo_rejected_without_waiting_for_writer(self):
+        os.mkfifo(self.root / self.identifier / 'source.docx', mode=0o600)
+        handle = self.files.lock(self.identifier)
+        try:
+            with self.assertRaises(StorageError):
+                handle.open('source.docx')
+        finally:
+            handle.close()
+
+    def test_closed_lease_cannot_fall_back_to_current_directory(self):
+        handle = self.files.lock(self.identifier)
+        handle.close()
+        for operation in (lambda: handle.open('source.docx'),
+                          lambda: handle.write('source.docx', b'content'),
+                          handle.publish, lambda: handle.unlink('source.docx'), handle.remove):
+            with self.assertRaisesRegex(StorageError, 'storage_lease_closed'):
+                operation()
