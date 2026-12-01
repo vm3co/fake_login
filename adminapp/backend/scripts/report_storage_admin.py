@@ -8,7 +8,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.repository.report_storage_schema import migrate_report_storage
+from backend.repository.report_runtime_schema import migrate_report_runtime
 from backend.services.report_storage import ReportStorage
+from backend.services.report_queue import ReportQueue
 
 
 async def run(arguments):
@@ -20,15 +22,22 @@ async def run(arguments):
         raise ValueError('Database confirmation mismatch')
     engine = create_async_engine(url, echo=False)
     try:
-        if arguments.action == 'migrate':
+        if arguments.action in ('migrate', 'migrate-runtime'):
             async with engine.begin() as connection:
-                await migrate_report_storage(connection)
+                if arguments.action == 'migrate':
+                    await migrate_report_storage(connection)
+                else:
+                    await migrate_report_runtime(connection)
             print('Report storage schema ready')
         else:
             store = ReportStorage(async_sessionmaker(engine, expire_on_commit=False),
                                   os.environ.get('REPORT_STORAGE_ROOT', '/var/lib/report-presentations'))
             try:
-                print(json.dumps(await store.cleanup()))
+                if arguments.action == 'configure-runtime':
+                    await ReportQueue(store).configure(arguments.concurrency)
+                    print('Report concurrency configured; restart report workers with matching configuration')
+                else:
+                    print(json.dumps(await store.cleanup()))
             finally:
                 store.close()
     finally:
@@ -37,7 +46,8 @@ async def run(arguments):
 
 def main():
     parser = argparse.ArgumentParser(description='Explicit report storage migration or reconciliation; no application startup')
-    parser.add_argument('action', choices=('migrate', 'reconcile'))
+    parser.add_argument('action', choices=('migrate', 'migrate-runtime', 'configure-runtime', 'reconcile'))
+    parser.add_argument('--concurrency', type=int, choices=(1, 2), default=1)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--confirm-database', required=True)
     arguments = parser.parse_args()

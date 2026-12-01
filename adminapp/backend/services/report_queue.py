@@ -1,0 +1,166 @@
+from datetime import timedelta
+from uuid import uuid4
+
+from sqlalchemy import func, insert, select, text, update
+
+from backend.core.report_presentation_contract import owner_from_authenticated_user
+from backend.repository.report_runtime_schema import report_jobs as jobs, runtime_settings, RUNTIME_VERSION
+from backend.repository.report_storage_schema import report_files as files
+from backend.services.report_private_files import StorageError, storage_id
+
+
+class ReportQueue:
+    def __init__(self, store, concurrency=1):
+        self.store = store
+        self.concurrency = concurrency
+        self.worker_id = str(uuid4())
+
+    async def initialize(self):
+        async with self.store.transaction() as session:
+            setting = (await session.execute(select(runtime_settings))).mappings().first()
+            if setting is None:
+                await session.execute(insert(runtime_settings).values(
+                    id=1, concurrency=self.concurrency, schema_version=RUNTIME_VERSION))
+            elif setting['concurrency'] != self.concurrency or setting['schema_version'] != RUNTIME_VERSION:
+                raise StorageError('runtime_configuration_mismatch')
+
+    async def configure(self, concurrency):
+        if concurrency not in (1, 2):
+            raise StorageError('invalid_report_configuration')
+        async with self.store.transaction() as session:
+            active = await session.scalar(select(func.count()).select_from(files).where(
+                files.c.state.in_(('processing', 'publishing'))))
+            if active:
+                raise StorageError('runtime_busy')
+            setting = (await session.execute(select(runtime_settings))).mappings().first()
+            if setting is None:
+                await session.execute(insert(runtime_settings).values(
+                    id=1, concurrency=concurrency, schema_version=RUNTIME_VERSION))
+            else:
+                if setting['schema_version'] != RUNTIME_VERSION:
+                    raise StorageError('runtime_configuration_mismatch')
+                await session.execute(update(runtime_settings).where(runtime_settings.c.id == 1).values(
+                    concurrency=concurrency))
+
+    async def submit(self, user, content):
+        job_id = str(uuid4())
+
+        async def register(session, identifier, now):
+            await session.execute(insert(jobs).values(job_id=job_id, storage_id=identifier,
+                                                      created_at=now, updated_at=now))
+
+        await self.store.create_upload(user, content, register=register)
+        return job_id
+
+    async def owned(self, session, user, job_id):
+        owner = owner_from_authenticated_user(user)
+        storage_id(job_id)
+        row = (await session.execute(select(jobs, files.c.source_sha256, files.c.parse_revision,
+                    files.c.missing_items, files.c.confirmation_accepted_at, files.c.contract_version,
+                    files.c.template_version)
+                    .join(files, files.c.storage_id == jobs.c.storage_id)
+                    .where(jobs.c.job_id == job_id, files.c.owner_type == owner.user_type,
+                           files.c.owner_id == owner.acct_uuid))).mappings().first()
+        if row is None:
+            raise StorageError('storage_unavailable')
+        return row
+
+    async def status(self, user, job_id):
+        async with self.store.transaction() as session:
+            row = await self.owned(session, user, job_id)
+            now = await self.store.now(session)
+            position = None
+            if row['state'] == 'queued':
+                position = await session.scalar(select(func.count()).select_from(jobs.join(files)).where(
+                    jobs.c.state == 'queued', files.c.state == 'queued',
+                    files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds),
+                    jobs.c.queue_sequence <= row['queue_sequence']))
+            result = {'job_id': job_id, 'status': row['state'], 'stage': row['stage'],
+                      'error_code': row['error_code'], 'queue_position': position,
+                      'ahead_count': position - 1 if position else None,
+                      'contract_version': row['contract_version'], 'template_version': row['template_version'],
+                      'created_at': row['created_at'], 'updated_at': row['updated_at'],
+                      'missing_items': row['missing_items'] or [],
+                      'source_sha256': row['source_sha256'] if row['state'] == 'awaiting_confirmation' else None,
+                      'parse_revision': row['parse_revision'] if row['state'] == 'awaiting_confirmation' else None}
+        artifact = await self.store.status(user, row['storage_id'])
+        result.update({key: artifact[key] for key in ('downloadable', 'expires_at', 'confirmation_expires_at')})
+        return result
+
+    async def identifier(self, user, job_id):
+        async with self.store.transaction() as session:
+            return (await self.owned(session, user, job_id))['storage_id']
+
+    async def confirm(self, user, job_id, confirmation):
+        identifier = await self.identifier(user, job_id)
+
+        async def requeue(session, storage_identifier, now):
+            await session.execute(update(jobs).where(jobs.c.job_id == job_id,
+                jobs.c.storage_id == storage_identifier).values(state='queued', stage='queued',
+                queue_sequence=text("nextval(pg_get_serial_sequence('report_jobs','queue_sequence'))"),
+                claimed_by=None, error_code=None, updated_at=now))
+
+        return await self.store.confirm(user, identifier, confirmation, on_confirm=requeue)
+
+    async def cancel(self, user, job_id):
+        result = await self.store.cancel(user, await self.identifier(user, job_id))
+        await self.reconcile()
+        return result
+
+    async def claim_next(self):
+        worker = None
+        try:
+            async with self.store.transaction() as session:
+                setting = (await session.execute(select(runtime_settings))).mappings().one()
+                if setting['concurrency'] != self.concurrency:
+                    raise StorageError('runtime_configuration_mismatch')
+                active = await session.scalar(select(func.count()).select_from(jobs).where(jobs.c.state == 'running'))
+                if active >= setting['concurrency']:
+                    return None
+                now = await self.store.now(session)
+                row = (await session.execute(select(jobs).join(files).where(
+                    jobs.c.state == 'queued', files.c.state == 'queued',
+                    files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds))
+                    .order_by(jobs.c.queue_sequence).limit(1))).mappings().first()
+                if row is None:
+                    return None
+                try:
+                    worker = await self.store.claim_in_transaction(session, row['storage_id'])
+                except BlockingIOError:
+                    return None
+                except (OSError, StorageError):
+                    await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(
+                        state='failed', updated_at=now))
+                    await session.execute(update(jobs).where(jobs.c.job_id == row['job_id']).values(
+                        state='failed', stage='failed', error_code='source_integrity', updated_at=now))
+                    return None
+                await session.execute(update(jobs).where(jobs.c.job_id == row['job_id']).values(
+                    state='running', stage='parsing', claimed_by=self.worker_id, updated_at=now))
+                saved = dict(await self.store.row(session, row['storage_id']))
+            return row['job_id'], worker, saved
+        except BaseException:
+            if worker is not None:
+                worker.handle.close()
+            raise
+
+    async def stage(self, job_id, stage):
+        async with self.store.transaction() as session:
+            await session.execute(update(jobs).where(jobs.c.job_id == job_id,
+                jobs.c.claimed_by == self.worker_id, jobs.c.state == 'running').values(stage=stage))
+
+    async def reconcile(self, job_id=None, error_code=None):
+        async with self.store.transaction() as session:
+            rows = (await session.execute(select(jobs.c.job_id, jobs.c.state, files.c.state.label('file_state'))
+                                          .join(files))).mappings().all()
+            for row in rows:
+                state = row['file_state']
+                if state in ('processing', 'publishing'):
+                    continue
+                mapped = 'completed' if state == 'ready' else state
+                if mapped == 'queued' and row['state'] == 'running':
+                    continue
+                values = {'state': mapped, 'stage': mapped, 'claimed_by': None,
+                          'updated_at': await self.store.now(session)}
+                if row['job_id'] == job_id and error_code:
+                    values['error_code'] = error_code
+                await session.execute(update(jobs).where(jobs.c.job_id == row['job_id']).values(**values))

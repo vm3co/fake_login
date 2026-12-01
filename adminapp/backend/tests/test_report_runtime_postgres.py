@@ -1,0 +1,326 @@
+import asyncio
+import base64
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from backend.api.report_presentation_api import get_router
+from backend.core.report_presentation_contract import DEFAULT_LIMITS, MissingConfirmation, MissingItem
+from backend.core.report_presentation_generator import generate_presentation
+from backend.core.report_runtime_contract import ReportRuntimeConfig
+from backend.repository.report_runtime_schema import migrate_report_runtime, report_jobs, runtime_settings
+from backend.repository.report_storage_schema import migrate_report_storage, report_files
+from backend.services.report_private_files import StorageError
+from backend.services.report_queue import ReportQueue
+from backend.services.report_runtime import ReportRuntime
+from backend.services.report_executor import ReportExecutor
+from backend.services.report_storage import ReportStorage
+from backend.services.report_bootstrap import start_report_runtime, stop_report_runtime
+from backend.tests.test_report_docx_parser import synthetic_document, document_bytes
+from backend.tests.test_report_docx_results import add_statistics, add_figures
+from backend.tests.test_report_presentation_generator import synthetic_report
+
+
+TEST_URL = os.environ.get('DPT_STORAGE_TEST_DATABASE_URL')
+
+
+@unittest.skipUnless(TEST_URL, 'requires isolated dpt_storage_test PostgreSQL')
+class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        if make_url(TEST_URL).database != 'dpt_storage_test':
+            raise RuntimeError('Refusing non-test database')
+        cls.artifact = generate_presentation(synthetic_report())
+
+    async def asyncSetUp(self):
+        self.schema = 'dpt_' + uuid4().hex
+        self.engine = create_async_engine(TEST_URL, connect_args={'server_settings': {'search_path': self.schema}})
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+            await migrate_report_storage(connection)
+            await migrate_report_runtime(connection)
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name) / 'reports'
+        self.time = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self.store = ReportStorage(self.sessions, self.root, clock=lambda: self.time)
+        self.queue = ReportQueue(self.store)
+        await self.queue.initialize()
+        self.user = {'user_type': 'customer', 'acct_uuid': str(uuid4())}
+        self.other = {'user_type': 'customer', 'acct_uuid': str(uuid4())}
+        self.runtime = None
+
+    async def asyncTearDown(self):
+        if self.runtime:
+            await self.runtime.stop()
+        self.store.close()
+        self.temp.cleanup()
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+        await self.engine.dispose()
+
+    async def test_atomic_submit_and_fifo_cross_worker_single(self):
+        first = await self.queue.submit(self.user, b'first')
+        second = await self.queue.submit(self.other, b'second')
+        self.assertEqual((await self.queue.status(self.other, second))['queue_position'], 2)
+        other_queue = ReportQueue(self.store)
+        claimed = await asyncio.gather(self.queue.claim_next(), other_queue.claim_next())
+        live = [item for item in claimed if item]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0][0], first)
+        self.assertIsNone((await self.queue.status(self.user, first))['queue_position'])
+        self.assertEqual((await self.queue.status(self.other, second))['queue_position'], 1)
+        await live[0][1].__aexit__()
+        await self.queue.reconcile()
+        async with self.store.transaction() as session:
+            names = (await session.execute(text('SELECT tablename FROM pg_tables WHERE schemaname=:schema'),
+                                           {'schema': self.schema})).scalars().all()
+        self.assertNotIn('job_runs', names)
+        self.assertEqual(len(names), 5)
+
+    async def test_two_global_slots_and_explicit_reconfiguration(self):
+        await self.queue.configure(2)
+        with self.assertRaisesRegex(StorageError, 'runtime_configuration_mismatch'):
+            await self.queue.claim_next()
+        first_queue = ReportQueue(self.store, 2)
+        second_queue = ReportQueue(self.store, 2)
+        await first_queue.initialize()
+        for owner in (self.user, self.other, {'user_type': 'admin', 'acct_uuid': 'admin'}):
+            await first_queue.submit(owner, b'source')
+        claimed = await asyncio.gather(first_queue.claim_next(), second_queue.claim_next())
+        self.assertTrue(all(claimed))
+        self.assertIsNone(await second_queue.claim_next())
+        with self.assertRaisesRegex(StorageError, 'runtime_busy'):
+            await self.queue.configure(1)
+        for item in claimed:
+            await item[1].__aexit__()
+
+    async def test_confirmation_requeues_last_and_is_idempotent(self):
+        first = await self.queue.submit(self.user, b'first')
+        second = await self.queue.submit(self.other, b'second')
+        _, worker, _ = await self.queue.claim_next()
+        missing = (MissingItem('customer_name', 'empty'),)
+        revision = str(uuid4())
+        async with worker:
+            await worker.wait_for_confirmation(revision, missing)
+        await self.queue.reconcile()
+        status = await self.queue.status(self.user, first)
+        self.assertEqual(status['status'], 'awaiting_confirmation')
+        self.assertIsNone(status['queue_position'])
+        self.assertEqual((await self.queue.status(self.other, second))['queue_position'], 1)
+        confirmation = MissingConfirmation(status['source_sha256'], revision, missing, True)
+        self.assertTrue(await self.queue.confirm(self.user, first, confirmation))
+        self.assertFalse(await self.queue.confirm(self.user, first, confirmation))
+        self.assertEqual((await self.queue.status(self.user, first))['queue_position'], 2)
+        with self.assertRaisesRegex(StorageError, 'missing_confirmation_required'):
+            await self.queue.confirm(self.user, first, replace(confirmation, source_sha256='wrong'))
+
+    async def test_bad_source_does_not_starve_fifo(self):
+        first = await self.queue.submit(self.user, b'first')
+        second = await self.queue.submit(self.other, b'second')
+        identifier = await self.queue.identifier(self.user, first)
+        handle = self.store.files.lock(identifier)
+        try:
+            handle.unlink('source.docx')
+            handle.write('source.docx', b'tampered')
+        finally:
+            handle.close()
+        self.assertIsNone(await self.queue.claim_next())
+        self.assertEqual((await self.queue.status(self.user, first))['status'], 'failed')
+        item = await self.queue.claim_next()
+        self.assertEqual(item[0], second)
+        await item[1].__aexit__()
+
+    async def test_cancel_queued_and_recover_stale_running(self):
+        first = await self.queue.submit(self.user, b'first')
+        self.assertEqual(await self.queue.cancel(self.user, first), 'cancelled')
+        second = await self.queue.submit(self.other, b'second')
+        _, worker, _ = await self.queue.claim_next()
+        worker.handle.close()
+        self.time += timedelta(seconds=121)
+        await self.store.cleanup()
+        await self.queue.reconcile()
+        self.assertEqual((await self.queue.status(self.other, second))['status'], 'failed')
+        self.assertIsNone(await self.queue.claim_next())
+
+    async def test_runtime_timeout_terminal_and_no_automatic_retry(self):
+        self.runtime = ReportRuntime(self.store, ReportRuntimeConfig(), ReportExecutor(0.001))
+        await self.runtime.start()
+        job = await self.runtime.queue.submit(self.user, b'source')
+        self.runtime.wake()
+        async with asyncio.timeout(10):
+            while (await self.queue.status(self.user, job))['status'] != 'failed':
+                await asyncio.sleep(0.02)
+        status = await self.queue.status(self.user, job)
+        self.assertEqual(status['error_code'], 'conversion_timeout')
+        self.assertIsNone(await self.queue.claim_next())
+        identifier = await self.queue.identifier(self.user, job)
+        self.assertFalse((self.root / identifier).exists())
+
+    async def test_running_cancellation_and_api_responsiveness(self):
+        started = asyncio.Event()
+        class WaitingExecutor:
+            async def run(self, source, accepted, **arguments):
+                started.set()
+                while not await arguments['cancelled']():
+                    await asyncio.sleep(0.01)
+                raise StorageError('cancel_requested')
+        self.runtime = ReportRuntime(self.store, ReportRuntimeConfig(), WaitingExecutor())
+        await self.runtime.start()
+        job = await self.runtime.queue.submit(self.user, b'source')
+        self.runtime.wake()
+        await asyncio.wait_for(started.wait(), 5)
+        async with await self.client(self.runtime) as client:
+            async with asyncio.timeout(2):
+                response = await client.get(f'/api/report-presentations/{job}', headers={'authorization': 'owner'})
+            self.assertEqual(response.json()['status'], 'running')
+            response = await client.post(f'/api/report-presentations/{job}/cancel', headers={'authorization': 'owner'})
+            self.assertEqual(response.json()['status'], 'cancel_requested')
+        await self.wait_status(job, 'cancelled')
+
+    async def test_migrations_idempotent_and_upload_registration_rollback(self):
+        async with self.engine.begin() as connection:
+            await migrate_report_runtime(connection)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 2)
+        async def fail_registration(*arguments):
+            raise RuntimeError('simulated database registration failure')
+        with self.assertRaises(RuntimeError):
+            await self.store.create_upload(self.user, b'source', register=fail_registration)
+        async with self.store.transaction() as session:
+            self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_files')), 0)
+            self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_jobs')), 0)
+        self.time += timedelta(seconds=301)
+        self.assertEqual((await self.store.cleanup())['cleaned'], 1)
+
+    async def test_bootstrap_explicit_schema_gate_and_shutdown(self):
+        app = SimpleNamespace(state=SimpleNamespace())
+        environment = {'REPORT_PRESENTATION_ENABLED': 'true',
+                       'REPORT_STORAGE_DATABASE_URL': TEST_URL,
+                       'REPORT_STORAGE_ROOT': str(self.root)}
+        with patch.dict(os.environ, environment), \
+                patch('backend.services.report_bootstrap.create_async_engine', return_value=self.engine):
+            runtime = await start_report_runtime(app)
+            self.assertIsNotNone(runtime)
+            self.assertIs(app.state.report_runtime, runtime)
+            await stop_report_runtime(app)
+            self.assertIsNone(app.state.report_runtime)
+            async with self.engine.begin() as connection:
+                await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version LIKE :version'),
+                                         {'version': '%report_runtime_v1'})
+            self.assertIsNone(await start_report_runtime(app))
+        self.assertIsNone(app.state.report_runtime)
+
+    async def client(self, runtime=None):
+        async def authenticate(request: Request):
+            token = request.headers.get('authorization')
+            if token == 'owner':
+                return self.user
+            if token == 'other':
+                return self.other
+            if token == 'admin':
+                return {'user_type': 'admin', 'acct_uuid': 'admin'}
+            raise HTTPException(401)
+        app = FastAPI()
+        app.include_router(get_router(authenticate), prefix='/api')
+        if runtime is not None:
+            app.state.report_runtime = runtime
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
+
+    async def test_api_disabled_upload_bounds_and_owner_isolation(self):
+        async with await self.client() as client:
+            self.assertEqual((await client.get('/api/report-presentations/unknown', headers={'authorization': 'owner'})).status_code, 503)
+        runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        async with await self.client(runtime) as client:
+            headers = {'authorization': 'owner'}
+            for name, content, expected in [('report.docm', b'x', 422), ('report.docx', b'', 422)]:
+                response = await client.post('/api/report-presentations', headers=headers, files={'file': (name, content)})
+                self.assertEqual(response.status_code, expected, response.text)
+            oversized = await client.post('/api/report-presentations', headers={**headers, 'content-length': str(22 * 1024**2)}, content=b'x')
+            self.assertEqual(oversized.status_code, 413)
+            response = await client.post('/api/report-presentations', headers=headers, files={'file': ('private.docx', b'source')})
+            self.assertEqual(response.status_code, 202, response.text)
+            job = response.json()['job_id']
+            self.assertNotIn('private.docx', response.text)
+            for token in ('other', 'admin'):
+                for path in (f'/{job}', f'/{job}/download'):
+                    self.assertEqual((await client.get('/api/report-presentations' + path, headers={'authorization': token})).status_code, 404)
+                for action in ('cancel', 'confirm'):
+                    body = {'source_sha256': '0' * 64, 'parse_revision': str(uuid4()), 'missing_items': [], 'accepted': False}
+                    response = await client.post(f'/api/report-presentations/{job}/{action}', headers={'authorization': token}, json=body)
+                    self.assertEqual(response.status_code, 404, response.text)
+            self.assertEqual((await client.get(f'/api/report-presentations/{job}')).status_code, 401)
+            self.assertEqual((await client.get(f'/api/report-presentations/{job}/download', headers=headers)).status_code, 410)
+
+    async def wait_status(self, job, state):
+        async with asyncio.timeout(30):
+            while True:
+                status = await self.queue.status(self.user, job)
+                if status['status'] == state:
+                    return status
+                if status['status'] == 'failed':
+                    self.fail(str(status))
+                await asyncio.sleep(0.02)
+
+    async def test_real_child_upload_status_download(self):
+        document = synthetic_document()
+        add_statistics(document)
+        add_figures(document)
+        self.runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        await self.runtime.start()
+        async with await self.client(self.runtime) as client:
+            headers = {'authorization': 'owner'}
+            response = await client.post('/api/report-presentations', headers=headers,
+                                        files={'file': ('report.docx', document_bytes(document))})
+            self.assertEqual(response.status_code, 202, response.text)
+            job = response.json()['job_id']
+            status = await self.wait_status(job, 'completed')
+            self.assertTrue(status['downloadable'])
+            response = await client.get(f'/api/report-presentations/{job}/download', headers=headers)
+            self.assertEqual(response.status_code, 200, response.text[:100])
+            self.assertTrue(response.content.startswith(b'PK'))
+            self.assertIn('report.pptx', response.headers['content-disposition'])
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            async with self.store.transaction() as session:
+                self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_download_leases')), 0)
+
+    async def test_real_child_missing_confirmation_and_resume(self):
+        document = synthetic_document()
+        add_statistics(document)
+        add_figures(document)
+        document.tables[0].cell(0, 0).paragraphs[0].text = ''
+        self.runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        await self.runtime.start()
+        job = await self.runtime.queue.submit(self.user, document_bytes(document))
+        self.runtime.wake()
+        status = await self.wait_status(job, 'awaiting_confirmation')
+        self.assertEqual(status['missing_items'], [{'target': 'customer_name', 'reason': 'empty'}])
+        async with await self.client(self.runtime) as client:
+            body = {key: status[key] for key in ('source_sha256', 'parse_revision', 'missing_items')}
+            response = await client.post(f'/api/report-presentations/{job}/confirm', headers={'authorization': 'owner'}, json={**body, 'accepted': True})
+            self.assertEqual(response.status_code, 200, response.text)
+        completed = await self.wait_status(job, 'completed')
+        self.assertEqual(completed['missing_items'], status['missing_items'])
+
+    async def test_malformed_not_confirmable_and_safe_error(self):
+        self.runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        await self.runtime.start()
+        job = await self.runtime.queue.submit(self.user, b'not a zip; private text')
+        self.runtime.wake()
+        async with asyncio.timeout(10):
+            while (await self.queue.status(self.user, job))['status'] != 'failed':
+                await asyncio.sleep(0.02)
+        status = await self.queue.status(self.user, job)
+        self.assertEqual(status['error_code'], 'unsupported_document')
+        self.assertNotIn('private text', str(status))

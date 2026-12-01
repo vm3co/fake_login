@@ -34,6 +34,8 @@ from backend.api import notification_api, job_api, create_task_api, domain_api, 
 
 from backend.workers.archiving_worker import ArchivingWorker
 from backend.repository.database import init_db
+from backend.services.report_bootstrap import start_report_runtime, stop_report_runtime
+from backend.api.report_presentation_api import get_router as report_router
 
 
 # Global worker instances
@@ -412,9 +414,11 @@ async def lifespan(app: FastAPI):
     if runtime_config["startup_cache_warming_enabled"]:
         start_runtime_task("cache_warming", "啟動快取預熱", run_cache_warming)
     
+    await start_report_runtime(app)
     yield
     
     # Shutdown
+    await stop_report_runtime(app)
     scheduler.shutdown(wait=False)
     await job_queue.stop()
     for task in runtime_tasks.values():
@@ -460,6 +464,7 @@ app.include_router(job_api.router, prefix="/api")
 app.include_router(task_backup_api.router, prefix="/api")
 app.include_router(create_task_api.router, prefix="/api")
 app.include_router(domain_api.router, prefix="/api/domain")
+app.include_router(report_router(), prefix="/api")
 
 # 設定模板目錄：掛載 React 打包好的靜態檔案（注意路徑）
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"

@@ -24,6 +24,21 @@ TERMINAL = frozenset({'failed', 'cancelled', 'expired', 'missing'})
 PENDING = ('queued', 'processing', 'awaiting_confirmation', 'publishing')
 
 
+async def file_io(operation, *arguments):
+    task = asyncio.create_task(asyncio.to_thread(operation, *arguments))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+def validate_artifact(content):
+    from io import BytesIO
+    from pptx import Presentation
+    _validate_package(content, len(Presentation(BytesIO(content)).slides))
+
+
 class ReportStorage:
     def __init__(self, sessions, root, limits=DEFAULT_LIMITS, clock=None):
         self.sessions = sessions
@@ -59,14 +74,14 @@ class ReportStorage:
         total = await session.scalar(select(func.coalesce(func.sum(files.c.reserved_bytes), 0)))
         owned = await session.scalar(select(func.coalesce(func.sum(files.c.reserved_bytes), 0)).where(
             files.c.owner_type == owner_type, files.c.owner_id == owner_id))
-        usage = self.files.usage()
+        usage = await file_io(self.files.usage)
         disk = os.fstatvfs(self.files.fd)
         if (max(total, usage) + additional > self.limits.storage_bytes
                 or owned + additional > self.limits.owner_storage_bytes
                 or disk.f_bavail * disk.f_frsize < additional):
             raise StorageError('storage_capacity')
 
-    async def create_upload(self, user, content):
+    async def create_upload(self, user, content, *, register=None):
         owner = owner_from_authenticated_user(user)
         if not isinstance(content, bytes) or len(content) > self.limits.upload_bytes:
             raise StorageError('resource_limit')
@@ -79,14 +94,16 @@ class ReportStorage:
                 raise StorageError('pending_limit')
             await self.capacity(session, owner.user_type, owner.acct_uuid, len(content))
             now = await self.now(session)
-            self.files.create(identifier)
+            await file_io(self.files.create, identifier)
             handle = self.files.lock(identifier)
             try:
-                handle.write('source.docx', content)
+                await file_io(handle.write, 'source.docx', content)
                 await session.execute(insert(files).values(
                     storage_id=identifier, owner_type=owner.user_type, owner_id=owner.acct_uuid,
                     state='queued', source_size=len(content), source_sha256=hashlib.sha256(content).hexdigest(),
                     reserved_bytes=len(content), created_at=now, queued_at=now, updated_at=now))
+                if register is not None:
+                    await register(session, identifier, now)
             finally:
                 handle.close()
         return identifier
@@ -101,7 +118,7 @@ class ReportStorage:
                 try:
                     handle = self.files.lock(identifier, shared=True)
                     try:
-                        available = handle.digest('artifact.pptx') == (row['artifact_size'], row['artifact_sha256'])
+                        available = await file_io(handle.digest, 'artifact.pptx') == (row['artifact_size'], row['artifact_sha256'])
                     finally:
                         handle.close()
                 except (OSError, StorageError):
@@ -113,23 +130,32 @@ class ReportStorage:
         handle = None
         try:
             async with self.transaction() as session:
-                row = await self.row(session, identifier)
-                if row['state'] != 'queued':
-                    raise StorageError('invalid_storage_state')
-                now = await self.now(session)
-                if row['queued_at'] + timedelta(seconds=self.limits.confirmation_seconds) <= now:
-                    raise StorageError('queue_expired')
-                handle = self.files.lock(identifier)
-                if handle.digest('source.docx') != (row['source_size'], row['source_sha256']):
-                    raise StorageError('source_integrity')
-                token = str(uuid4())
-                await session.execute(update(files).where(files.c.storage_id == identifier).values(
-                    state='processing', worker_token=token,
-                    worker_expires_at=now + timedelta(seconds=self.limits.wall_seconds), updated_at=now))
-            return WorkerLease(self, identifier, token, handle)
+                worker = await self.claim_in_transaction(session, identifier)
+                handle = worker.handle
+            return worker
         except BaseException:
             if handle is not None:
                 handle.close()
+            raise
+
+    async def claim_in_transaction(self, session, identifier):
+        row = await self.row(session, identifier)
+        if row['state'] != 'queued':
+            raise StorageError('invalid_storage_state')
+        now = await self.now(session)
+        if row['queued_at'] + timedelta(seconds=self.limits.confirmation_seconds) <= now:
+            raise StorageError('queue_expired')
+        handle = self.files.lock(identifier)
+        try:
+            if await file_io(handle.digest, 'source.docx') != (row['source_size'], row['source_sha256']):
+                raise StorageError('source_integrity')
+            token = str(uuid4())
+            await session.execute(update(files).where(files.c.storage_id == identifier).values(
+                state='processing', worker_token=token,
+                worker_expires_at=now + timedelta(seconds=self.limits.wall_seconds), updated_at=now))
+            return WorkerLease(self, identifier, token, handle)
+        except BaseException:
+            handle.close()
             raise
 
     async def worker_row(self, session, worker):
@@ -171,7 +197,7 @@ class ReportStorage:
                 confirmation_expires_at=now + timedelta(seconds=self.limits.confirmation_seconds),
                 confirmation_accepted_at=None, worker_token=None, worker_expires_at=None, updated_at=now))
 
-    async def confirm(self, user, identifier, confirmation: MissingConfirmation):
+    async def confirm(self, user, identifier, confirmation: MissingConfirmation, *, on_confirm=None):
         owner_from_authenticated_user(user)
         async with self.transaction() as session:
             row = await self.row(session, identifier, user)
@@ -188,6 +214,8 @@ class ReportStorage:
             await session.execute(update(files).where(files.c.storage_id == identifier).values(
                 state='queued', confirmation_accepted_at=now, confirmation_expires_at=None,
                 queued_at=now, updated_at=now))
+            if on_confirm is not None:
+                await on_confirm(session, identifier, now)
             return True
 
     async def cancel(self, user, identifier):
@@ -210,9 +238,7 @@ class ReportStorage:
         content = generated.content
         if len(content) > self.limits.owner_storage_bytes:
             raise StorageError('storage_capacity')
-        from io import BytesIO
-        from pptx import Presentation
-        _validate_package(content, len(Presentation(BytesIO(content)).slides))
+        await file_io(validate_artifact, content)
         async with self.transaction() as session:
             row, now = await self.worker_row(session, worker)
             if row['state'] != 'processing':
@@ -222,7 +248,7 @@ class ReportStorage:
                     or warnings and row['confirmation_accepted_at'] is None):
                 raise StorageError('missing_confirmation_required')
             await self.capacity(session, row['owner_type'], row['owner_id'], len(content))
-            worker.handle.write('artifact.part', content)
+            await file_io(worker.handle.write, 'artifact.part', content)
             await session.execute(update(files).where(files.c.storage_id == worker.identifier).values(
                 state='publishing', artifact_size=len(content), artifact_sha256=hashlib.sha256(content).hexdigest(),
                 template_version=generated.template_version, contract_version=CONTRACT_VERSION,
@@ -233,10 +259,10 @@ class ReportStorage:
             row, now = await self.worker_row(session, worker)
             if row['state'] != 'publishing':
                 raise StorageError('invalid_storage_state')
-            if worker.handle.digest('artifact.part') != (row['artifact_size'], row['artifact_sha256']):
+            if await file_io(worker.handle.digest, 'artifact.part') != (row['artifact_size'], row['artifact_sha256']):
                 raise StorageError('artifact_integrity')
-            worker.handle.publish()
-            worker.handle.unlink('source.docx')
+            await file_io(worker.handle.publish)
+            await file_io(worker.handle.unlink, 'source.docx')
             await self.mark_ready(session, row, now)
 
     async def mark_ready(self, session, row, now):
@@ -274,7 +300,7 @@ class ReportStorage:
                     raise StorageError('artifact_unavailable')
                 try:
                     handle = self.files.lock(identifier, shared=True)
-                    if handle.digest('artifact.pptx') != (row['artifact_size'], row['artifact_sha256']):
+                    if await file_io(handle.digest, 'artifact.pptx') != (row['artifact_size'], row['artifact_sha256']):
                         raise StorageError('artifact_unavailable')
                     stream = handle.open('artifact.pptx')
                 except (OSError, StorageError):
@@ -319,14 +345,14 @@ class ReportStorage:
                             recovered = False
                             for name in ('artifact.pptx', 'artifact.part'):
                                 try:
-                                    valid = handle.digest(name) == (row['artifact_size'], row['artifact_sha256'])
+                                    valid = await file_io(handle.digest, name) == (row['artifact_size'], row['artifact_sha256'])
                                 except FileNotFoundError:
                                     continue
                                 if valid:
                                     if name == 'artifact.part':
-                                        handle.publish()
-                                    handle.unlink('source.docx')
-                                    handle.unlink('artifact.part')
+                                        await file_io(handle.publish)
+                                    await file_io(handle.unlink, 'source.docx')
+                                    await file_io(handle.unlink, 'artifact.part')
                                     await self.mark_ready(session, row, now)
                                     result['recovered'] += 1
                                     recovered = True
@@ -344,19 +370,19 @@ class ReportStorage:
                         state = 'expired'
                     elif state == 'ready':
                         try:
-                            valid = handle.digest('artifact.pptx') == (row['artifact_size'], row['artifact_sha256'])
+                            valid = await file_io(handle.digest, 'artifact.pptx') == (row['artifact_size'], row['artifact_sha256'])
                         except FileNotFoundError:
                             valid = False
                         if not valid:
                             state = 'missing'
                         elif row['expires_at'] > now:
-                            handle.unlink('source.docx')
-                            handle.unlink('artifact.part')
+                            await file_io(handle.unlink, 'source.docx')
+                            await file_io(handle.unlink, 'artifact.part')
                             continue
                         else:
                             state = 'expired'
                     if state in TERMINAL:
-                        handle.remove()
+                        await file_io(handle.remove)
                         await session.execute(delete(leases).where(leases.c.storage_id == identifier))
                         await session.execute(update(files).where(files.c.storage_id == identifier).values(
                             state=state, reserved_bytes=0, worker_token=None, worker_expires_at=None, updated_at=now))
@@ -383,7 +409,7 @@ class ReportStorage:
                     if age < self.limits.cleanup_interval_seconds:
                         continue
                     handle = self.files.lock(name)
-                    handle.remove()
+                    await file_io(handle.remove)
                     result['cleaned'] += 1
                 except BlockingIOError:
                     result['busy'] += 1
@@ -408,10 +434,10 @@ class WorkerLease:
     async def read_source(self):
         async with self.store.transaction() as session:
             row, _ = await self.store.worker_row(session, self)
-            if self.handle.digest('source.docx') != (row['source_size'], row['source_sha256']):
+            if await file_io(self.handle.digest, 'source.docx') != (row['source_size'], row['source_sha256']):
                 raise StorageError('source_integrity')
             with self.handle.open('source.docx') as stream:
-                return stream.read(self.store.limits.upload_bytes + 1)
+                return await file_io(stream.read, self.store.limits.upload_bytes + 1)
 
     async def heartbeat(self):
         await self.store.heartbeat(self)
