@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import os
@@ -312,6 +313,50 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
         completed = await self.wait_status(job, 'completed')
         self.assertEqual(completed['missing_items'], status['missing_items'])
+
+    async def test_asgi_download_disconnect_waits_for_lease_cleanup(self):
+        job = await self.queue.submit(self.user, b'source')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        async with await self.client(runtime) as client:
+            app = client._transport.app
+            original = self.store.download
+            finished = asyncio.Event()
+            streamed = asyncio.Event()
+
+            @asynccontextmanager
+            async def delayed_cleanup(*arguments):
+                async with original(*arguments) as lease:
+                    try:
+                        yield lease
+                    finally:
+                        await asyncio.sleep(0.01)
+                finished.set()
+
+            async def receive():
+                await streamed.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message):
+                if message['type'] == 'http.response.body' and message.get('body'):
+                    streamed.set()
+                    await asyncio.sleep(0.01)
+
+            scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.0'},
+                     'http_version': '1.1', 'method': 'GET', 'scheme': 'http',
+                     'path': f'/api/report-presentations/{job}/download', 'root_path': '',
+                     'query_string': b'', 'headers': [(b'authorization', b'owner')],
+                     'server': ('test', 80), 'client': ('test', 1)}
+            with patch.object(self.store, 'download', delayed_cleanup):
+                await app(scope, receive, send)
+            self.assertTrue(finished.is_set())
+        async with self.store.transaction() as session:
+            self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_download_leases')), 0)
+        handle = self.store.files.lock(await self.queue.identifier(self.user, job))
+        handle.close()
 
     async def test_malformed_not_confirmable_and_safe_error(self):
         self.runtime = ReportRuntime(self.store, ReportRuntimeConfig())

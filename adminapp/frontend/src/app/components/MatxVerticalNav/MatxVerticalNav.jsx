@@ -127,6 +127,7 @@ export default function MatxVerticalNav({ items }) {
           <InternalLink key={index}>
             <NavLink
               to={item.path}
+              aria-label={item.name}
               className={({ isActive }) =>
                 isActive
                   ? `navItemActive ${mode === "compact" && "compactNavItem"}`

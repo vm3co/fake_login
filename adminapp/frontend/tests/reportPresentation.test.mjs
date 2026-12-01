@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  canUseReports, reportSessionKey, clearReportSession, readReportJobs, saveReportJobs,
+  validateReportFile, validatePresentationDownload, REPORT_MIME, reportClient, reportStateLabel
+} from "../src/app/views/report-presentations/reportPresentation.js";
+
+const identifier = "12345678-1234-1234-1234-123456789012";
+function storage() {
+  const values = {};
+  Object.defineProperties(values, {
+    getItem: { value: key => values[key] ?? null },
+    setItem: { value: (key, value) => { values[key] = value; } },
+    removeItem: { value: key => { delete values[key]; } }
+  });
+  return values;
+}
+
+test("role and stable customer identity remain separated", () => {
+  for (const user_type of ["admin", "user", "customer"]) assert.ok(canUseReports({ user_type }));
+  for (const user_type of ["platform_admin", "unknown", undefined]) assert.ok(!canUseReports({ user_type }));
+  const first = reportSessionKey({ user_type: "customer", acct_uuid: "parent", customer_uuid: "first" });
+  const second = reportSessionKey({ user_type: "customer", acct_uuid: "parent", customer_uuid: "second" });
+  assert.notEqual(first, second);
+  assert.equal(reportSessionKey({ user_type: "customer", acct_uuid: "parent" }), null);
+});
+
+test("session retains only known IDs and logout clears all report scopes", () => {
+  const store = storage();
+  store.setItem("unrelated", "preserve");
+  const key = reportSessionKey({ user_type: "user", acct_uuid: "first" });
+  saveReportJobs(key, [identifier, identifier, "private filename.docx", "../../escape"], store);
+  assert.deepEqual(readReportJobs(key, store), [identifier]);
+  assert.deepEqual(readReportJobs(reportSessionKey({ user_type: "user", acct_uuid: "second" }), store), []);
+  clearReportSession(store);
+  assert.deepEqual(readReportJobs(key, store), []);
+  assert.equal(store.getItem("unrelated"), "preserve");
+});
+
+test("file boundaries use filename and size, not MIME alone", () => {
+  assert.equal(validateReportFile({ name: "REPORT.DOCX", size: 20 * 1024 ** 2 }), null);
+  for (const file of [null, { name: "report.docm", size: 1 }, { name: "report.docx", size: 0 }, { name: "report.docx", size: 20 * 1024 ** 2 + 1 }]) assert.ok(validateReportFile(file));
+});
+
+test("downloads reject HTML, JSON and corrupt bytes without saving", async () => {
+  const zip = new Blob([new Uint8Array([80, 75, 3, 4])]);
+  assert.equal(await validatePresentationDownload({ headers: { "content-type": REPORT_MIME }, data: zip }), zip);
+  for (const response of [
+    { headers: { "content-type": "application/json" }, data: zip },
+    { headers: { "content-type": REPORT_MIME }, data: new Blob(["<html>"]) }
+  ]) await assert.rejects(validatePresentationDownload(response), error => error.code === "download_invalid");
+});
+
+test("confirmation echoes the exact server revision and missing list", async () => {
+  const calls = [];
+  const client = reportClient({ post: async (...args) => { calls.push(args); return { data: { accepted: true } }; } });
+  const job = { job_id: identifier, source_sha256: "hash", parse_revision: "revision", missing_items: [{ target: "figures.7", reason: "not_found" }] };
+  await client.confirm(job, "signal");
+  assert.deepEqual(calls[0][1], { source_sha256: "hash", parse_revision: "revision", missing_items: job.missing_items, accepted: true });
+  assert.equal(calls[0][2].signal, "signal");
+  await assert.rejects(client.cancel("../other"));
+});
+
+test("queue label never invents an ETA or percentage", () => {
+  assert.equal(reportStateLabel({ status: "queued", queue_position: 2, ahead_count: 1 }), "等待第 2 件，前方 1 件");
+  assert.equal(reportStateLabel({ status: "running", stage: "parsing" }), "解析文件中");
+  assert.equal(reportStateLabel({ status: "awaiting_confirmation" }), "等待確認缺漏");
+});

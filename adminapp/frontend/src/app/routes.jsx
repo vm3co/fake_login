@@ -27,6 +27,7 @@ const LoginLogs = Loadable(lazy(() => import("app/views/admin/LoginLogs")));
 const AnnouncementPage = Loadable(lazy(() => import("app/views/admin/AnnouncementPage")));
 // ADMIN PAGE → domain management
 const DomainListPage = Loadable(lazy(() => import("app/views/admin/DomainListPage")));
+const ReportPresentationPage = Loadable(lazy(() => import("app/views/report-presentations/ReportPresentationPage")));
 
 // CUSTOMER PAGE
 const Customer = Loadable(lazy(() => import("app/views/customer/Customer")));
@@ -58,6 +59,7 @@ const routes = [
       { path: "/admin/announcement", element: <AnnouncementPage />, auth: authRoles.admin },
       // admin page → domain management route
       { path: "/admin/domains", element: <DomainListPage />, auth: authRoles.admin },
+      { path: "/report-presentations", element: <ReportPresentationPage /> },
     ]
   },
 
@@ -70,7 +72,8 @@ const routes = [
       </AuthGuard>
     ),
     children: [
-      { path: "", element: <Customer /> }
+      { path: "", element: <Customer /> },
+      { path: "report-presentations", element: <ReportPresentationPage /> }
       // 其他客戶專用路由...
     ]
   },

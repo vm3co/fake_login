@@ -1,4 +1,4 @@
-import asyncio
+import anyio
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -164,14 +164,19 @@ def get_router(authenticate=report_user):
             nonlocal closed
             if not closed:
                 closed = True
-                await context.__aexit__(None, None, None)
+                with anyio.CancelScope(shield=True):
+                    await context.__aexit__(None, None, None)
 
         async def content():
             try:
-                while chunk := await lease.read():
+                while True:
+                    with anyio.CancelScope(shield=True):
+                        chunk = await lease.read()
+                    if not chunk:
+                        break
                     yield chunk
             finally:
-                await asyncio.shield(close())
+                await close()
 
         return StreamingResponse(content(), media_type=lease.content_type,
             headers={'Content-Disposition': lease.content_disposition, 'Content-Length': str(lease.size),

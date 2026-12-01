@@ -2,6 +2,7 @@ import { createContext, useEffect, useReducer, useState } from "react";
 import { useSnackbar } from 'notistack';
 import { jwtDecode } from "jwt-decode";
 import axios from "axios";
+import { clearReportSession } from "app/views/report-presentations/reportPresentation";
 // GLOBAL CUSTOM COMPONENTS
 import Loading from "app/components/MatxLoading";
 
@@ -30,6 +31,7 @@ const setSession = (accessToken) => {
     localStorage.setItem("accessToken", accessToken);
     axios.defaults.headers.common.Authorization = `Bearer ${accessToken}`;
   } else {
+    clearReportSession();
     localStorage.removeItem("accessToken");
     delete axios.defaults.headers.common.Authorization;
   }
@@ -179,6 +181,7 @@ export const AuthProvider = ({ children }) => {
         return;
       }
 
+      clearReportSession();
       setSession(accessToken);
       setUserCookies(user);
       dispatch({ type: "LOGIN", payload: { user } });

@@ -1,0 +1,136 @@
+import axios from "axios";
+
+export const REPORT_API = "/api/report-presentations";
+export const REPORT_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+export const SESSION_PREFIX = "report-presentations:";
+export const ACTIVE_STATES = new Set(["queued", "running", "awaiting_confirmation"]);
+const IDENTIFIER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function canUseReports(user) {
+  return ["admin", "user", "customer"].includes(user?.user_type);
+}
+
+export function reportSessionKey(user) {
+  if (!canUseReports(user)) return null;
+  const identity = user.user_type === "customer" ? user.customer_uuid : user.acct_uuid;
+  return identity ? SESSION_PREFIX + JSON.stringify([user.user_type, identity]) : null;
+}
+
+export function clearReportSession(storage = globalThis.sessionStorage) {
+  try {
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith(SESSION_PREFIX)) storage.removeItem(key);
+    }
+  } catch {
+    return;
+  }
+}
+
+export function readReportJobs(key, storage = globalThis.sessionStorage) {
+  try {
+    const jobs = JSON.parse(storage.getItem(key));
+    return key && Array.isArray(jobs) ? [...new Set(jobs.filter(isJobId))].slice(0, 10) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveReportJobs(key, jobs, storage = globalThis.sessionStorage) {
+  try {
+    if (key) storage.setItem(key, JSON.stringify([...new Set(jobs.filter(isJobId))].slice(0, 10)));
+  } catch {
+    return false;
+  }
+  return Boolean(key);
+}
+
+export function isJobId(value) {
+  return typeof value === "string" && IDENTIFIER.test(value);
+}
+
+export function validateReportFile(file) {
+  if (!file || !/\.docx$/i.test(file.name)) return "請選擇 DOCX 文件。";
+  if (!file.size) return "文件是空的，請重新選擇。";
+  if (file.size > 20 * 1024 ** 2) return "文件超過 20 MiB 上限。";
+  return null;
+}
+
+export function reportMessage(error) {
+  const code = error?.response?.data?.detail || error?.code;
+  const messages = {
+    report_feature_disabled: "報告轉簡報功能尚未啟用。",
+    report_not_found: "找不到這份工作，或目前帳號無法存取。",
+    report_presentation_forbidden: "目前帳號無法使用報告轉簡報。",
+    resource_limit: "文件超過處理限制，請調整後重新上傳。",
+    pending_limit: "已有兩份未完成工作，請先完成或取消其中一份。",
+    storage_capacity: "暫存空間不足，請稍後再試。",
+    confirmation_expired: "缺漏確認已到期，請重新上傳。",
+    artifact_unavailable: "簡報尚不可下載，或已到期。",
+    missing_confirmation_required: "確認內容已改變，請重新取得工作狀態。",
+    unsupported_document: "文件格式不支援，請使用有效的 DOCX 文件。",
+    encrypted_document: "無法處理加密文件。",
+    corrupt_document: "文件已損壞，請檢查後重新上傳。",
+    text_overflow: "來源文字超出版面可容納範圍，請調整文件。",
+    conversion_timeout: "轉換超時，請檢查文件後重新上傳。",
+    source_integrity: "來源文件完整性檢查失敗，請重新上傳。",
+    confirmation_changed: "重新解析結果已變更，請重新上傳並確認。",
+    download_invalid: "下載內容不是有效的 PPTX，未儲存檔案。"
+  };
+  if (error?.response?.status === 401) return "登入已過期，請重新登入。";
+  return messages[code] || "暫時無法完成操作，請稍後重新整理工作狀態。";
+}
+
+export function reportStateLabel(job) {
+  if (!job) return "等待取得狀態";
+  if (job.status === "queued") return job.queue_position > 0
+    ? `等待第 ${job.queue_position} 件，前方 ${job.ahead_count ?? job.queue_position - 1} 件` : "排隊中";
+  if (job.status === "running") return ({ parsing: "解析文件中", generating: "生成簡報中", publishing: "驗證與發布中" })[job.stage] || "處理中";
+  return ({ awaiting_confirmation: "等待確認缺漏", completed: "轉換完成", failed: "轉換失敗", cancelled: "已取消", expired: "已到期", missing: "成品已失效" })[job.status] || "狀態暫不可用";
+}
+
+export async function validatePresentationDownload(response) {
+  const type = response.headers?.["content-type"]?.split(";")[0].trim();
+  const blob = response.data;
+  if (type !== REPORT_MIME || !(blob instanceof Blob) || blob.size < 4) throw Object.assign(new Error(), { code: "download_invalid" });
+  const signature = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (!signature.every((value, index) => value === [80, 75, 3, 4][index])) throw Object.assign(new Error(), { code: "download_invalid" });
+  return blob;
+}
+
+export function reportClient(client = axios) {
+  const path = (identifier, action = "") => {
+    if (!isJobId(identifier)) throw new Error("invalid_job_id");
+    return `${REPORT_API}/${identifier}${action}`;
+  };
+  return {
+    async upload(file, signal) {
+      const body = new FormData();
+      body.append("file", file);
+      const { data } = await client.post(REPORT_API, body, { signal });
+      if (!isJobId(data.job_id)) throw new Error("invalid_job_id");
+      return data;
+    },
+    async status(identifier, signal) {
+      return (await client.get(path(identifier), { signal })).data;
+    },
+    async confirm(job, signal) {
+      return (await client.post(path(job.job_id, "/confirm"), {
+        source_sha256: job.source_sha256, parse_revision: job.parse_revision,
+        missing_items: job.missing_items, accepted: true
+      }, { signal })).data;
+    },
+    async cancel(identifier, signal) {
+      return (await client.post(path(identifier, "/cancel"), null, { signal })).data;
+    },
+    async download(identifier, signal) {
+      try {
+        return await validatePresentationDownload(await client.get(path(identifier, "/download"), { responseType: "blob", signal }));
+      } catch (error) {
+        if (error.response?.data instanceof Blob && error.response.data.size < 65536) {
+          try { error.response.data = JSON.parse(await error.response.data.text()); } catch { throw error; }
+        }
+        throw error;
+      }
+    }
+  };
+}
