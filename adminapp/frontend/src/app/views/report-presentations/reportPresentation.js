@@ -59,6 +59,7 @@ export function reportMessage(error) {
   const code = error?.response?.data?.detail || error?.code;
   const messages = {
     report_feature_disabled: "報告轉簡報功能尚未啟用。",
+    report_not_accepting: "報告轉簡報暫停接收新工作及缺漏確認，既有簡報仍可於期限內下載。",
     report_not_found: "找不到這份工作，或目前帳號無法存取。",
     report_presentation_forbidden: "目前帳號無法使用報告轉簡報。",
     resource_limit: "文件超過處理限制，請調整後重新上傳。",

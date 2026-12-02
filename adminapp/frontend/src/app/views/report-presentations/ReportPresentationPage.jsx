@@ -49,6 +49,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
   const { job, busy, expired } = state;
   const working = ACTIVE_STATES.has(job?.status);
   const waiting = job?.status === "awaiting_confirmation";
+  const paused = ["drain", "readonly"].includes(job?.service_mode);
 
   function selectFile(event) {
     const chosen = event.target.files?.[0];
@@ -66,6 +67,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
   return (
     <Box sx={{ maxWidth: 1200, mx: "auto", p: { xs: 2, sm: 3 }, minWidth: 0, "& *": { letterSpacing: 0 } }}>
       <Typography component="h1" variant="h5" sx={{ mb: 3, fontWeight: 600 }}>報告轉簡報</Typography>
+      {paused && <Alert severity="info" sx={{ mb: 2 }}>暫停接收新工作與缺漏確認，既有簡報仍可於期限內下載。</Alert>}
       <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "300px minmax(0, 1fr)" }, gap: { xs: 3, md: 4 } }}>
         <Box component="form" onSubmit={submit} sx={{ minWidth: 0 }}>
           <Typography component="h2" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>上傳報告</Typography>
@@ -80,7 +82,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>DOCX / 20 MiB</Typography>
           </Box>
           {fileError && <Alert severity="error" sx={{ mt: 2 }}>{fileError}</Alert>}
-          <Button fullWidth type="submit" variant="contained" startIcon={busy === "upload" ? <CircularProgress size={18} color="inherit" /> : <UploadFileIcon />} disabled={Boolean(busy) || !file || Boolean(fileError)} sx={{ mt: 2 }}>
+          <Button fullWidth type="submit" variant="contained" startIcon={busy === "upload" ? <CircularProgress size={18} color="inherit" /> : <UploadFileIcon />} disabled={Boolean(busy) || paused || !file || Boolean(fileError)} sx={{ mt: 2 }}>
             {busy === "upload" ? "提交中" : "上傳並轉換"}
           </Button>
         </Box>
@@ -121,7 +123,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
               )}
               <Divider sx={{ my: 2 }} />
               <Stack direction="row" gap={1} flexWrap="wrap">
-                {waiting && <Button variant="contained" startIcon={<TaskAltIcon />} disabled={Boolean(busy) || expired} onClick={state.confirm}>{busy === "confirm" ? "確認中" : "繼續產生，缺漏留空"}</Button>}
+                {waiting && <Button variant="contained" startIcon={<TaskAltIcon />} disabled={Boolean(busy) || expired || paused} onClick={state.confirm}>{busy === "confirm" ? "確認中" : "繼續產生，缺漏留空"}</Button>}
                 {working && <Button color="error" startIcon={<CancelIcon />} disabled={Boolean(busy) || state.cancelRequested} onClick={state.cancel}>取消工作</Button>}
                 {job.status === "completed" && <Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={state.download}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button>}
               </Stack>

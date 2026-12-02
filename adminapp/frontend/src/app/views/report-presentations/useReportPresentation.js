@@ -88,7 +88,7 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     } catch (failure) {
       if (!alive.current || controller.signal.aborted) return;
       if (failure.response?.status === 401) unauthorized.current();
-      const unknown = name === "upload" && (!failure.response || failure.response.status >= 500) && failure.response?.data?.detail !== "report_feature_disabled";
+      const unknown = name === "upload" && (!failure.response || failure.response.status >= 500) && !["report_feature_disabled", "report_not_accepting"].includes(failure.response?.data?.detail);
       setUncertain(unknown);
       setActionError(unknown ? "連線中斷或伺服器未回覆，無法確認工作是否已建立；未自動重新上傳。" : reportMessage(failure));
     } finally {

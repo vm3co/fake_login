@@ -68,6 +68,8 @@ def report_error(error):
         return HTTPException(410, detail=code)
     if code in ('unsupported_document', 'missing_confirmation_required'):
         return HTTPException(422, detail=code)
+    if code == 'report_not_accepting':
+        return HTTPException(503, detail=code)
     return HTTPException(503, detail='report_temporarily_unavailable')
 
 

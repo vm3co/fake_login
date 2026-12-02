@@ -40,6 +40,23 @@
 
 ## 快速開始
 
+### Word 報告轉 PPTX
+
+目前 Compose 已預設啟用報告轉簡報，第一次啟動會自動建立報告專用資料表，使用既有 PostgreSQL 連線設定及私有命名卷。先建置前端，再於專案根目錄建置／啟動服務：
+
+```sh
+cd adminapp/frontend
+npm run build
+cd ../..
+docker compose up -d --build
+```
+
+啟動完成後，以一般管理端或客戶帳號登入，開啟「報告轉簡報」，上傳既定格式 DOCX（上限 20 MiB），即可產生並下載可編輯的 PPTX；缺漏項目需本人確認後留空，不使用 AI 補值。platform_admin 不提供此功能。請使用 Nginx 管理後台網址（預設 http://localhost/），不要開啟受測者域名。
+
+Compose 預設 `REPORT_PRESENTATION_ENABLED=true`、`REPORT_PRESENTATION_AUTO_SETUP=true`、同時處理 1 件。未指定 `REPORT_STORAGE_DATABASE_URL` 時，自動初始化模式會沿用 `POSTGRES_*`（未設定則與現有應用相同的預設）；需要獨立 DB 時可明確指定 URL。`.env` 或 shell 的明確設定仍優先，設為 false 不會被預設值覆蓋。
+
+自動初始化僅適用全新報告結構，不修改業務資料表；既有正確版本只驗證並啟動，不把 drain／readonly 改回 active、不延長下載期限。舊版／不完整／未知結構或錯誤卷權限會拒絕啟用，不自動覆蓋或刪資料；需按 [報告功能操作手冊](大型修改計畫/Word報告轉公版簡報/23_DPT-011_啟停部署與回復手冊.md) 處理。上述指令會載入既有開發 override，並使用目前工作區程式；不代表不可變正式映像發布或原有任務／備援版本已通過上線門檻。
+
 ### 任務版本同步與備援區（尚未正式上線）
 
 - Dashboard 提供今日任務、全部任務；左側選單「任務歷史版本」提供獨立歷史快照列表與唯讀明細，客戶現行任務管理不混入歷史版本。歷史頁支援重建觀測檢查、整份Excel匯出及單份永久刪除，不代表全系統災難備份。

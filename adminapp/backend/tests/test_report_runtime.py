@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from backend.api.report_presentation_api import authenticated_report_owner
 from backend.core.report_presentation_contract import ParsedReport, MissingItem
-from backend.core.report_runtime_contract import ReportRuntimeConfig, bind_accepted_confirmation
+from backend.core.report_runtime_contract import ReportRuntimeConfig, bind_accepted_confirmation, report_database_url
 from backend.services.report_bootstrap import start_report_runtime
 from backend.services.report_executor import ReportExecutor
 from backend.services.report_private_files import StorageError
@@ -55,7 +55,25 @@ while True:
     def test_default_disabled_single_conversion(self):
         config = ReportRuntimeConfig.from_environment({})
         self.assertFalse(config.enabled)
+        self.assertFalse(config.auto_setup)
         self.assertEqual(config.concurrency, 1)
+
+    def test_auto_setup_database_defaults_and_encoded_credentials(self):
+        with self.assertRaises(ValueError):
+            report_database_url({})
+        environment = {'REPORT_PRESENTATION_AUTO_SETUP': 'true'}
+        self.assertEqual(report_database_url(environment).host, 'postgres-db')
+        self.assertEqual(report_database_url(environment).database, 'mydatabase')
+        environment.update(POSTGRES_USER='user@name', POSTGRES_PASSWORD='a@b:/?#%')
+        url = report_database_url(environment)
+        from sqlalchemy.engine import make_url
+        self.assertEqual(make_url(url.render_as_string(hide_password=False)).password, 'a@b:/?#%')
+        environment['REPORT_STORAGE_DATABASE_URL'] = 'postgresql+asyncpg://other:secret@isolated:5432/explicit'
+        self.assertEqual(report_database_url(environment).database, 'explicit')
+        environment['REPORT_STORAGE_DATABASE_URL'] = 'sqlite:///wrong'
+        with self.assertRaises(ValueError):
+            report_database_url(environment)
+        self.assertTrue(ReportRuntimeConfig.from_environment({'REPORT_PRESENTATION_AUTO_SETUP': 'true'}).auto_setup)
 
     def test_configurable_two_and_invalid_values(self):
         config = ReportRuntimeConfig.from_environment({'REPORT_PRESENTATION_ENABLED': 'true',
@@ -66,6 +84,7 @@ while True:
                             {'REPORT_PRESENTATION_CONCURRENCY': '3'},
                             {'REPORT_PRESENTATION_CONCURRENCY': 'invalid'},
                             {'REPORT_PRESENTATION_ENABLED': 'yes'},
+                            {'REPORT_PRESENTATION_AUTO_SETUP': 'yes'},
                             {'REPORT_STORAGE_ROOT': '../outside'}):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 ReportRuntimeConfig.from_environment(environment)
@@ -105,7 +124,7 @@ class RuntimeAsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_bootstrap_never_opens_database_or_storage(self):
         app = SimpleNamespace(state=SimpleNamespace())
-        with patch.dict(os.environ, {'REPORT_PRESENTATION_ENABLED': 'false'}, clear=True), \
+        with patch.dict(os.environ, {'REPORT_PRESENTATION_ENABLED': 'false', 'REPORT_PRESENTATION_AUTO_SETUP': 'true'}, clear=True), \
                 patch('backend.services.report_bootstrap.create_async_engine') as engine:
             self.assertIsNone(await start_report_runtime(app))
             engine.assert_not_called()

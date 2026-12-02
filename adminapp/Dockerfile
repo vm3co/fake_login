@@ -29,11 +29,14 @@ RUN pip install --no-cache-dir --upgrade pip \
 # 5. 複製應用程式原始碼
 # 由於 WORKDIR 已經是 /app，這裡用 "." 即可，寫法更簡潔
 COPY . .
+RUN test -f frontend/dist/index.html \
+    && test -f backend/resources/report_presentation/v1/template.pptx \
+    && test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 
 # 6. 安全性優化：建立並切換到非 root 使用者 (選用，但強烈建議)
 # 預設 Docker 用 root 跑，若被駭客攻破可能會影響 Host 系統
 # 建立一個名為 'appuser' 的使用者
-RUN adduser --disabled-password --no-create-home appuser \
+RUN adduser --disabled-password --gecos "" --no-create-home appuser \
     && chown -R appuser:appuser /app
 # 由於 Playwright 需要寫入一些 browser metadata，我們確保 appuser 對 ~/.cache 也有權限
 RUN mkdir -p /home/appuser/.cache && chown -R appuser:appuser /home/appuser/.cache
@@ -44,4 +47,4 @@ USER appuser
 EXPOSE 8080
 
 # 8. 啟動指令
-CMD ["python", "run.py"]
+CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080"]

@@ -4,7 +4,8 @@ from uuid import uuid4
 from sqlalchemy import func, insert, select, text, update
 
 from backend.core.report_presentation_contract import owner_from_authenticated_user
-from backend.repository.report_runtime_schema import report_jobs as jobs, runtime_settings, RUNTIME_VERSION
+from backend.repository.report_runtime_schema import report_jobs as jobs, runtime_settings
+from backend.repository.report_operations_schema import OPERATIONS_VERSION, report_operations
 from backend.repository.report_storage_schema import report_files as files
 from backend.services.report_private_files import StorageError, storage_id
 
@@ -19,10 +20,49 @@ class ReportQueue:
         async with self.store.transaction() as session:
             setting = (await session.execute(select(runtime_settings))).mappings().first()
             if setting is None:
+                await self.mode(session)
                 await session.execute(insert(runtime_settings).values(
-                    id=1, concurrency=self.concurrency, schema_version=RUNTIME_VERSION))
-            elif setting['concurrency'] != self.concurrency or setting['schema_version'] != RUNTIME_VERSION:
+                    id=1, concurrency=self.concurrency, schema_version=OPERATIONS_VERSION))
+            elif setting['concurrency'] != self.concurrency or setting['schema_version'] != OPERATIONS_VERSION:
                 raise StorageError('runtime_configuration_mismatch')
+            else:
+                await self.mode(session)
+
+    async def mode(self, session):
+        value = await session.scalar(select(report_operations.c.mode).where(report_operations.c.id == 1))
+        if value not in ('active', 'drain', 'readonly'):
+            raise StorageError('runtime_configuration_mismatch')
+        return value
+
+    async def admit(self, session):
+        if await self.mode(session) != 'active':
+            raise StorageError('report_not_accepting')
+
+    async def set_mode(self, mode):
+        if mode not in ('active', 'drain', 'readonly'):
+            raise StorageError('invalid_report_configuration')
+        async with self.store.transaction() as session:
+            previous = await self.mode(session)
+            if mode == 'readonly' and previous != 'readonly':
+                if previous != 'drain':
+                    raise StorageError('report_drain_required')
+                now = await self.store.now(session)
+                active = await session.scalar(select(func.count()).select_from(files).where(
+                    (files.c.state.in_(('processing', 'publishing')))
+                    | ((files.c.state == 'queued') & (files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds)))))
+                if active:
+                    raise StorageError('runtime_busy')
+            await session.execute(update(report_operations).where(report_operations.c.id == 1).values(
+                mode=mode, updated_at=await self.store.now(session)))
+        return mode
+
+    async def operation_status(self):
+        async with self.store.transaction() as session:
+            mode = await self.mode(session)
+            setting = (await session.execute(select(runtime_settings))).mappings().first()
+            counts = (await session.execute(select(files.c.state, func.count()).group_by(files.c.state))).all()
+            return {'mode': mode, 'concurrency': setting['concurrency'] if setting else None,
+                    'schema_version': setting['schema_version'] if setting else None, 'states': dict(counts)}
 
     async def configure(self, concurrency):
         if concurrency not in (1, 2):
@@ -35,9 +75,9 @@ class ReportQueue:
             setting = (await session.execute(select(runtime_settings))).mappings().first()
             if setting is None:
                 await session.execute(insert(runtime_settings).values(
-                    id=1, concurrency=concurrency, schema_version=RUNTIME_VERSION))
+                    id=1, concurrency=concurrency, schema_version=OPERATIONS_VERSION))
             else:
-                if setting['schema_version'] != RUNTIME_VERSION:
+                if setting['schema_version'] != OPERATIONS_VERSION:
                     raise StorageError('runtime_configuration_mismatch')
                 await session.execute(update(runtime_settings).where(runtime_settings.c.id == 1).values(
                     concurrency=concurrency))
@@ -49,7 +89,7 @@ class ReportQueue:
             await session.execute(insert(jobs).values(job_id=job_id, storage_id=identifier,
                                                       created_at=now, updated_at=now))
 
-        await self.store.create_upload(user, content, register=register)
+        await self.store.create_upload(user, content, register=register, admit=self.admit)
         return job_id
 
     async def owned(self, session, user, job_id):
@@ -76,6 +116,7 @@ class ReportQueue:
                     files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds),
                     jobs.c.queue_sequence <= row['queue_sequence']))
             result = {'job_id': job_id, 'status': row['state'], 'stage': row['stage'],
+                      'service_mode': await self.mode(session),
                       'error_code': row['error_code'], 'queue_position': position,
                       'ahead_count': position - 1 if position else None,
                       'contract_version': row['contract_version'], 'template_version': row['template_version'],
@@ -95,6 +136,7 @@ class ReportQueue:
         identifier = await self.identifier(user, job_id)
 
         async def requeue(session, storage_identifier, now):
+            await self.admit(session)
             await session.execute(update(jobs).where(jobs.c.job_id == job_id,
                 jobs.c.storage_id == storage_identifier).values(state='queued', stage='queued',
                 queue_sequence=text("nextval(pg_get_serial_sequence('report_jobs','queue_sequence'))"),
@@ -112,8 +154,10 @@ class ReportQueue:
         try:
             async with self.store.transaction() as session:
                 setting = (await session.execute(select(runtime_settings))).mappings().one()
-                if setting['concurrency'] != self.concurrency:
+                if setting['concurrency'] != self.concurrency or setting['schema_version'] != OPERATIONS_VERSION:
                     raise StorageError('runtime_configuration_mismatch')
+                if await self.mode(session) == 'readonly':
+                    return None
                 active = await session.scalar(select(func.count()).select_from(jobs).where(jobs.c.state == 'running'))
                 if active >= setting['concurrency']:
                     return None

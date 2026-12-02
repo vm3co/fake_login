@@ -9,6 +9,7 @@ requests
 pandas
 httpx
 passlib
+bcrypt==4.0.1
 apscheduler
 python-jose
 openpyxl

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from backend.api.report_presentation_api import get_router
 from backend.core.report_runtime_contract import ReportRuntimeConfig
 from backend.repository.report_runtime_schema import migrate_report_runtime
+from backend.repository.report_operations_schema import migrate_report_operations
 from backend.repository.report_storage_schema import migrate_report_storage
 from backend.services.report_runtime import ReportRuntime
 from backend.services.report_storage import ReportStorage
@@ -55,6 +56,7 @@ async def lifespan(app):
         async with engine.begin() as connection:
             await migrate_report_storage(connection)
             await migrate_report_runtime(connection)
+            await migrate_report_operations(connection)
         store = ReportStorage(async_sessionmaker(engine, expire_on_commit=False), directory)
         runtime = ReportRuntime(store, ReportRuntimeConfig(enabled=True, root=directory))
         await runtime.start()

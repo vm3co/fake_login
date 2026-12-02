@@ -79,12 +79,14 @@ class ReportStorage:
                 or disk.f_bavail * disk.f_frsize < additional):
             raise StorageError('storage_capacity')
 
-    async def create_upload(self, user, content, *, register=None):
+    async def create_upload(self, user, content, *, register=None, admit=None):
         owner = owner_from_authenticated_user(user)
         if not isinstance(content, bytes) or len(content) > self.limits.upload_bytes:
             raise StorageError('resource_limit')
         identifier = str(uuid4())
         async with self.transaction() as session:
+            if admit is not None:
+                await admit(session)
             pending = await session.scalar(select(func.count()).select_from(files).where(
                 files.c.owner_type == owner.user_type, files.c.owner_id == owner.acct_uuid,
                 files.c.state.in_(PENDING)))
