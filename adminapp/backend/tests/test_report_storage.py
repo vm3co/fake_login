@@ -5,8 +5,54 @@ import sys
 import tempfile
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 from backend.services.report_private_files import PrivateFiles, StorageError
+
+
+class ArtifactValidationTests(unittest.TestCase):
+    def test_validation_does_not_build_python_pptx_object_graph(self):
+        from backend.core.report_presentation_generator import generate_presentation
+        from backend.services.report_storage import validate_artifact
+        from backend.tests.test_report_presentation_generator import synthetic_report
+
+        content = generate_presentation(synthetic_report()).content
+        with patch('pptx.Presentation', side_effect=AssertionError('Object graph must not be loaded')):
+            for _ in range(3):
+                validate_artifact(content)
+
+    def test_missing_duplicate_and_wrong_slide_relationships_rejected(self):
+        from io import BytesIO
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from lxml import etree
+        from backend.core.report_presentation_generator import generate_presentation, PresentationGenerationError
+        from backend.services.report_storage import validate_artifact
+        from backend.tests.test_report_presentation_generator import synthetic_report
+
+        content = generate_presentation(synthetic_report()).content
+        for failure in ('missing', 'duplicate', 'wrong_relationship', 'missing_root'):
+            with self.subTest(failure=failure), ZipFile(BytesIO(content)) as original:
+                parts = {name: original.read(name) for name in original.namelist()}
+                root = etree.fromstring(parts['ppt/presentation.xml'])
+                slides = root.find('{http://schemas.openxmlformats.org/presentationml/2006/main}sldIdLst')
+                if failure == 'missing':
+                    slides[0].set('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id', 'absent')
+                elif failure == 'duplicate':
+                    slides.append(etree.fromstring(etree.tostring(slides[0])))
+                elif failure == 'wrong_relationship':
+                    relations = etree.fromstring(parts['ppt/_rels/presentation.xml.rels'])
+                    identifier = slides[0].get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
+                    next(node for node in relations if node.get('Id') == identifier).set('Type', 'wrong')
+                    parts['ppt/_rels/presentation.xml.rels'] = etree.tostring(relations)
+                else:
+                    parts.pop('_rels/.rels')
+                parts['ppt/presentation.xml'] = etree.tostring(root)
+                stream = BytesIO()
+                with ZipFile(stream, 'w', ZIP_DEFLATED) as archive:
+                    for name, payload in parts.items():
+                        archive.writestr(name, payload)
+                with self.assertRaises(PresentationGenerationError):
+                    validate_artifact(stream.getvalue())
 
 
 class PrivateFileTests(unittest.TestCase):

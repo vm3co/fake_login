@@ -310,12 +310,15 @@ def _relationship_part(part):
 def _validate_package(content, expected_slides=29):
     with ZipFile(BytesIO(content)) as archive:
         names = set(archive.namelist())
-        if archive.testzip() is not None:
+        if len(names) != len(archive.infolist()) or archive.testzip() is not None:
             raise PresentationGenerationError('invalid_output')
+        roots = {}
         for name in names:
             if not name.endswith(('.xml', '.rels')):
                 continue
             root = ET.fromstring(archive.read(name))
+            if name in ('ppt/presentation.xml', 'ppt/_rels/presentation.xml.rels', '_rels/.rels', '[Content_Types].xml'):
+                roots[name] = root
             if name.endswith('.rels'):
                 parent = posixpath.dirname(posixpath.dirname(name))
                 for relation in root:
@@ -327,7 +330,35 @@ def _validate_package(content, expected_slides=29):
                         resolved = target.lstrip('/')
                     if resolved not in names:
                         raise PresentationGenerationError('invalid_output')
-        if len(Presentation(BytesIO(content)).slides) != expected_slides:
+        required = ('ppt/presentation.xml', 'ppt/_rels/presentation.xml.rels', '_rels/.rels', '[Content_Types].xml')
+        if any(name not in roots for name in required):
+            raise PresentationGenerationError('invalid_output')
+        presentation = roots['ppt/presentation.xml']
+        slide_list = presentation.find(qn('p:sldIdLst'))
+        if presentation.tag != qn('p:presentation') or slide_list is None or not len(slide_list):
+            raise PresentationGenerationError('invalid_output')
+        if expected_slides is not None and len(slide_list) != expected_slides:
+            raise PresentationGenerationError('invalid_output')
+        relations = {relation.get('Id'): relation for relation in roots['ppt/_rels/presentation.xml.rels']}
+        identifiers, targets, numbers = set(), set(), set()
+        for slide in slide_list:
+            identifier, number = slide.get(qn('r:id')), slide.get('id')
+            relation = relations.get(identifier)
+            if (slide.tag != qn('p:sldId') or not identifier or not number or identifier in identifiers
+                    or number in numbers or relation is None or relation.get('Type', '').rsplit('/', 1)[-1] != 'slide'):
+                raise PresentationGenerationError('invalid_output')
+            target = relation.get('Target', '')
+            resolved = posixpath.normpath(posixpath.join('ppt', target)).lstrip('/') if not target.startswith('/') else target.lstrip('/')
+            if resolved in targets or resolved not in names or ET.fromstring(archive.read(resolved)).tag != qn('p:sld'):
+                raise PresentationGenerationError('invalid_output')
+            identifiers.add(identifier)
+            numbers.add(number)
+            targets.add(resolved)
+        office = [relation for relation in roots['_rels/.rels'] if relation.get('Type', '').rsplit('/', 1)[-1] == 'officeDocument']
+        content_type = 'application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml'
+        if (len(office) != 1 or office[0].get('Target', '').lstrip('/') != 'ppt/presentation.xml'
+                or not any(node.get('PartName') == '/ppt/presentation.xml' and node.get('ContentType') == content_type
+                           for node in roots['[Content_Types].xml'])):
             raise PresentationGenerationError('invalid_output')
 
 

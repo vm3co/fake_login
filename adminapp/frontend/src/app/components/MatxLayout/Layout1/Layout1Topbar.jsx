@@ -53,10 +53,12 @@ const TopbarContainer = styled("div")(({ theme }) => ({
 const UserMenu = styled("div")({
   padding: 4,
   display: "flex",
+  minWidth: 0,
+  maxWidth: "100%",
   borderRadius: 24,
   cursor: "pointer",
   alignItems: "center",
-  "& span": { margin: "0 8px" }
+  "& span": { margin: "0 8px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }
 });
 
 const StyledItem = styled(MenuItem)(({ theme }) => ({
@@ -121,26 +123,26 @@ const Layout1Topbar = () => {
   return (
     <TopbarRoot>
       <TopbarContainer>
-        <Box display="flex">
-          <StyledIconButton onClick={handleSidebarToggle}>
+        <Box display="flex" sx={{ flex: 1, minWidth: 0 }}>
+          <StyledIconButton onClick={handleSidebarToggle} aria-label="切換導覽選單" sx={{ flexShrink: 0 }}>
             <Menu />
           </StyledIconButton>
 
-          <Box display="flex" ml="auto" alignItems="center">
-            <Typography variant="h4" component="h6" sx={{ mr: 2, fontWeight: 'bold', fontFamily: 'Noto Sans TC, sans-serif' }}>
+          <Box display="flex" alignItems="center" sx={{ minWidth: 0 }}>
+            <Typography noWrap title="社交工程管理系統" variant="h4" component="h6" sx={{ mr: 2, fontSize: { xs: 18, sm: 24, md: 28 }, fontWeight: 'bold', fontFamily: 'Noto Sans TC, sans-serif' }}>
               社交工程管理系統
             </Typography>
           </Box>
         </Box>
 
-        <Box display="flex" alignItems="center">
+        <Box display="flex" alignItems="center" sx={{ minWidth: 0, maxWidth: { xs: '48%', sm: '55%' }, flexShrink: 0, '& > div:last-child': { minWidth: 0, overflow: 'hidden' } }}>
           {/* 使用 JobContext 的全域通知，這邊不再需要額外的 Span */}
 
           <NotificationBar />
 
           <MatxMenu
             menuButton={
-              <UserMenu>
+              <UserMenu title={user.name}>
                 <Span>
                   Hi <strong>{user.name}</strong>
                 </Span>

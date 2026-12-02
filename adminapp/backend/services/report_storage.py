@@ -34,9 +34,7 @@ async def file_io(operation, *arguments):
 
 
 def validate_artifact(content):
-    from io import BytesIO
-    from pptx import Presentation
-    _validate_package(content, len(Presentation(BytesIO(content)).slides))
+    _validate_package(content, expected_slides=None)
 
 
 class ReportStorage:
