@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert, Box, Button, CircularProgress, Divider, FormControl, InputLabel, MenuItem,
-  Select, Stack, Tooltip, Typography, IconButton, List, ListItem, ListItemText, TextField
+  Select, Stack, Tooltip, Typography, IconButton, List, ListItem, ListItemText, TextField, InputAdornment
 } from "@mui/material";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 import DownloadIcon from "@mui/icons-material/Download";
@@ -11,9 +11,13 @@ import CancelIcon from "@mui/icons-material/Cancel";
 import TaskAltIcon from "@mui/icons-material/TaskAlt";
 import DescriptionIcon from "@mui/icons-material/Description";
 import SaveIcon from "@mui/icons-material/Save";
+import EditIcon from "@mui/icons-material/Edit";
+import CloseIcon from "@mui/icons-material/Close";
+import AddIcon from "@mui/icons-material/Add";
+import CheckIcon from "@mui/icons-material/Check";
 import { visuallyHidden } from "@mui/utils";
 import useAuth from "app/hooks/useAuth";
-import { ACTIVE_STATES, canUseReports, reportJobLabel, reportMessage, reportSessionKey, reportStateLabel, validateReportFile, validReportName } from "./reportPresentation";
+import { ACTIVE_STATES, canUseReports, droppedReportFile, reportDownloadName, reportJobError, reportJobLabel, reportSessionKey, reportStateLabel, validateReportFile, validOutputName, validReportName } from "./reportPresentation";
 import useReportPresentation from "./useReportPresentation";
 
 const labels = {
@@ -44,12 +48,32 @@ function dateLabel(value) {
 }
 
 function JobNameField({ job, busy, onRename }) {
+  const [editing, setEditing] = useState(false);
   const [name, setName] = useState(job.display_name || job.original_filename || "");
   const invalid = !validReportName(name);
+  if (!editing) return (
+    <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0, mb: 2 }}>
+      <Typography component="h2" variant="h6" sx={{ overflowWrap: "anywhere", minWidth: 0 }}>{reportJobLabel(job)}</Typography>
+      <Tooltip title="重新命名工作"><span><IconButton aria-label="重新命名工作" disabled={Boolean(busy)} onClick={() => setEditing(true)}><EditIcon fontSize="small" /></IconButton></span></Tooltip>
+    </Stack>
+  );
   return (
-    <Box component="form" onSubmit={event => { event.preventDefault(); if (!invalid && !busy) onRename(name.trim()); }} sx={{ display: "flex", gap: 1, alignItems: "flex-start", mb: 2, minWidth: 0 }}>
-      <TextField label="工作名稱" size="small" fullWidth value={name} onChange={event => setName(event.target.value)} disabled={Boolean(busy)} inputProps={{ maxLength: 200 }} error={Boolean(name) && invalid} />
-      <Tooltip title="儲存工作名稱"><span><IconButton type="submit" aria-label="儲存工作名稱" disabled={Boolean(busy) || invalid || name.trim() === job.display_name}><SaveIcon /></IconButton></span></Tooltip>
+    <Box component="form" onSubmit={async event => { event.preventDefault(); if (!invalid && !busy && await onRename(name.trim())) setEditing(false); }} sx={{ display: "flex", gap: 0.5, alignItems: "flex-start", mb: 2, minWidth: 0 }}>
+      <TextField autoFocus label="工作名稱" size="small" fullWidth value={name} onChange={event => setName(event.target.value)} disabled={Boolean(busy)} inputProps={{ maxLength: 200 }} error={Boolean(name) && invalid} />
+      <Tooltip title="儲存工作名稱"><span><IconButton type="submit" aria-label="儲存工作名稱" disabled={Boolean(busy) || invalid}><CheckIcon /></IconButton></span></Tooltip>
+      <Tooltip title="取消編輯"><span><IconButton aria-label="取消編輯工作名稱" disabled={Boolean(busy)} onClick={() => { setName(job.display_name || job.original_filename || ""); setEditing(false); }}><CloseIcon /></IconButton></span></Tooltip>
+    </Box>
+  );
+}
+
+function OutputNameField({ job, busy, onRename }) {
+  const original = reportDownloadName(job).replace(/\.pptx$/i, "");
+  const [name, setName] = useState(original);
+  const invalid = !validOutputName(name);
+  return (
+    <Box component="form" onSubmit={event => { event.preventDefault(); if (!invalid && !busy) onRename(name); }} sx={{ display: "flex", gap: 1, alignItems: "flex-start", my: 2, minWidth: 0 }}>
+      <TextField label="簡報檔名" size="small" fullWidth value={name} onChange={event => setName(event.target.value)} disabled={Boolean(busy)} inputProps={{ maxLength: 180 }} InputProps={{ endAdornment: <InputAdornment position="end">.pptx</InputAdornment> }} error={Boolean(name) && invalid} />
+      <Tooltip title="儲存簡報檔名"><span><IconButton type="submit" aria-label="儲存簡報檔名" disabled={Boolean(busy) || invalid || name === original}><SaveIcon /></IconButton></span></Tooltip>
     </Box>
   );
 }
@@ -58,15 +82,25 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
   const state = useReportPresentation(sessionKey, onUnauthorized);
   const [file, setFile] = useState(null);
   const [fileError, setFileError] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const input = useRef(null);
+  const dragDepth = useRef(0);
   const { job, busy, expired } = state;
   const working = ACTIVE_STATES.has(job?.status);
   const waiting = job?.status === "awaiting_confirmation";
   const paused = ["drain", "readonly"].includes(job?.service_mode);
+  const jobError = reportJobError(job);
+
+  function receiveFile(chosen, error = null) {
+    if (busy) return;
+    setFile(chosen || null);
+    setFileError(error || (chosen ? validateReportFile(chosen) || "" : ""));
+  }
 
   function selectFile(event) {
-    const chosen = event.target.files?.[0];
-    setFile(chosen || null);
-    setFileError(chosen ? validateReportFile(chosen) || "" : "");
+    const files = Array.from(event.target.files || []);
+    receiveFile(files.length === 1 ? files[0] : null, files.length > 1 ? "一次只能選擇一份 DOCX 文件。" : null);
+    event.target.value = "";
   }
 
   function submit(event) {
@@ -79,18 +113,30 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
   return (
     <Box sx={{ maxWidth: 1200, mx: "auto", p: { xs: 2, sm: 3 }, minWidth: 0, "& *": { letterSpacing: 0 } }}>
       <Typography component="h1" variant="h5" sx={{ mb: 3, fontWeight: 600 }}>報告轉簡報</Typography>
+      <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} spacing={1.5} sx={{ pb: 3, mb: 3, borderBottom: "1px solid", borderColor: "divider" }}>
+        <FormControl size="small" sx={{ flex: 1, minWidth: 0 }}>
+          <InputLabel shrink id="report-job-label">目前工作</InputLabel>
+          <Select displayEmpty labelId="report-job-label" label="目前工作" value={state.selected} onChange={event => state.choose(event.target.value)} disabled={Boolean(busy)} sx={{ "& .MuiSelect-select": { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} MenuProps={{ PaperProps: { sx: { maxWidth: "calc(100vw - 32px)", "& .MuiMenuItem-root": { whiteSpace: "normal", overflowWrap: "anywhere" } } } }}>
+            <MenuItem value="">新增轉換</MenuItem>
+            {state.ids.map(identifier => <MenuItem key={identifier} value={identifier}>{state.jobs[identifier] ? reportJobLabel(state.jobs[identifier]) : "讀取文件名稱中"}</MenuItem>)}
+          </Select>
+        </FormControl>
+        <Stack direction="row" spacing={1} justifyContent="flex-end">
+          <Tooltip title="重新整理工作狀態"><span><IconButton aria-label="重新整理工作狀態" onClick={state.refresh} disabled={Boolean(busy) || !state.selected}><RefreshIcon /></IconButton></span></Tooltip>
+          <Button startIcon={<AddIcon />} variant="outlined" disabled={Boolean(busy)} onClick={() => { state.choose(""); receiveFile(null); }}>新增轉換</Button>
+        </Stack>
+      </Stack>
       {paused && <Alert severity="info" sx={{ mb: 2 }}>暫停接收新工作與缺漏確認，既有簡報仍可於期限內下載。</Alert>}
-      <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "300px minmax(0, 1fr)" }, gap: { xs: 3, md: 4 } }}>
-        <Box component="form" onSubmit={submit} sx={{ minWidth: 0 }}>
+      {state.error && <Alert severity={state.uncertain ? "warning" : "error"} sx={{ mb: 2 }} role="alert">{state.error}</Alert>}
+      {!state.selected ? (
+        <Box component="form" onSubmit={submit} sx={{ minWidth: 0, maxWidth: 720, mx: "auto" }}>
           <Typography component="h2" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>上傳報告</Typography>
-          <Box sx={{ border: "1px dashed", borderColor: fileError ? "error.main" : "divider", borderRadius: 1, p: 3, textAlign: "center" }}>
+          <input ref={input} type="file" accept=".docx" aria-label="選擇 DOCX 文件" style={visuallyHidden} disabled={Boolean(busy)} onChange={selectFile} />
+          <Box aria-label="DOCX 拖曳區" onDragEnter={event => { event.preventDefault(); if (!busy) { dragDepth.current += 1; setDragging(true); } }} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = busy ? "none" : "copy"; }} onDragLeave={event => { event.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false); }} onDrop={event => { event.preventDefault(); dragDepth.current = 0; setDragging(false); if (!busy) { const result = droppedReportFile(event.dataTransfer); receiveFile(result.error ? null : result.file, result.error); } }} sx={{ border: "2px dashed", borderColor: fileError ? "error.main" : dragging ? "primary.main" : "divider", bgcolor: dragging ? "action.selected" : "transparent", borderRadius: 1, p: { xs: 3, sm: 5 }, textAlign: "center", minHeight: 220, display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center" }}>
             <DescriptionIcon color="action" sx={{ fontSize: 40, mb: 1 }} />
-            <Typography variant="body2" sx={{ mb: 2, overflowWrap: "anywhere" }}>{file?.name || "尚未選擇文件"}</Typography>
+            <Typography variant="body2" sx={{ mb: 2, overflowWrap: "anywhere", maxWidth: "100%" }}>{file?.name || "將 DOCX 拖曳至此"}</Typography>
             {file && <Typography variant="caption" display="block" sx={{ mb: 2 }}>{(file.size / 1024 ** 2).toFixed(2)} MiB</Typography>}
-            <Button component="label" tabIndex={-1} variant="outlined" startIcon={<UploadFileIcon />} disabled={Boolean(busy)} sx={{ "&:focus-within": { outline: "2px solid", outlineColor: "primary.main", outlineOffset: 2 } }}>
-              選擇 DOCX
-              <input type="file" accept=".docx" aria-label="選擇 DOCX 文件" style={visuallyHidden} disabled={Boolean(busy)} onChange={selectFile} />
-            </Button>
+            <Stack direction="row" spacing={1} alignItems="center"><Button variant="outlined" startIcon={<UploadFileIcon />} disabled={Boolean(busy)} onClick={() => input.current?.click()}>{file ? "更換 DOCX" : "選擇 DOCX"}</Button>{file && <Tooltip title="移除文件"><span><IconButton aria-label="移除文件" disabled={Boolean(busy)} onClick={() => receiveFile(null)}><CloseIcon /></IconButton></span></Tooltip>}</Stack>
             <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 1 }}>DOCX / 20 MiB</Typography>
           </Box>
           {fileError && <Alert severity="error" sx={{ mt: 2 }}>{fileError}</Alert>}
@@ -98,22 +144,9 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
             {busy === "upload" ? "提交中" : "上傳並轉換"}
           </Button>
         </Box>
-
-        <Box component="section" aria-label="本人轉換工作" sx={{ minWidth: 0, borderLeft: { md: "1px solid" }, borderColor: { md: "divider" }, pl: { md: 4 } }}>
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 2 }}>
-            <Typography component="h2" variant="subtitle1" sx={{ fontWeight: 600 }}>轉換工作</Typography>
-            <Tooltip title="重新整理工作狀態"><span><IconButton aria-label="重新整理工作狀態" onClick={state.refresh} disabled={Boolean(busy) || !state.selected}><RefreshIcon /></IconButton></span></Tooltip>
-          </Stack>
-          {state.ids.length > 0 && (
-            <FormControl fullWidth size="small" sx={{ mb: 2 }}>
-              <InputLabel id="report-job-label">工作</InputLabel>
-              <Select labelId="report-job-label" label="工作" value={state.selected} onChange={event => state.choose(event.target.value)} disabled={Boolean(busy)} sx={{ "& .MuiSelect-select": { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} MenuProps={{ PaperProps: { sx: { maxWidth: "calc(100vw - 32px)", "& .MuiMenuItem-root": { whiteSpace: "normal", overflowWrap: "anywhere" } } } }}>
-                {state.ids.map(identifier => <MenuItem key={identifier} value={identifier}>{state.jobs[identifier] ? reportJobLabel(state.jobs[identifier]) : "讀取文件名稱中"}</MenuItem>)}
-              </Select>
-            </FormControl>
-          )}
-          {state.error && <Alert severity={state.uncertain ? "warning" : "error"} sx={{ mb: 2 }} role="alert">{state.error}</Alert>}
-          {!state.selected ? <Typography color="text.secondary" variant="body2">尚無轉換工作</Typography> : !job ? (
+      ) : (
+        <Box component="section" aria-label="本人轉換工作" sx={{ minWidth: 0 }}>
+          {!job ? (
             !state.error && <Stack direction="row" alignItems="center" spacing={1}><CircularProgress size={18} /><Typography variant="body2">讀取工作狀態中</Typography></Stack>
           ) : (
             <>
@@ -125,7 +158,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
               </Stack>
               <Typography variant="caption" color="text.secondary" display="block">建立時間：{dateLabel(job.created_at)}</Typography>
               {job.expires_at && <Typography variant="caption" color="text.secondary" display="block">下載期限：{dateLabel(job.expires_at)}</Typography>}
-              {job.error_code && <Alert severity="error" sx={{ mt: 2 }}>{reportMessage({ code: job.error_code })}</Alert>}
+              {jobError && <Alert severity="error" sx={{ mt: 2 }}>{jobError}</Alert>}
               {job.missing_items?.length > 0 && (
                 <Box sx={{ mt: 2 }}>
                   <Alert severity="warning">{waiting ? "下列項目無法擷取，是否繼續並將缺漏處留空？確認後會重新排隊。" : job.status === "completed" ? "本份簡報已依確認將下列缺漏處留空。" : "本次擷取發現下列缺漏。"}</Alert>
@@ -139,13 +172,15 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
               <Stack direction="row" gap={1} flexWrap="wrap">
                 {waiting && <Button variant="contained" startIcon={<TaskAltIcon />} disabled={Boolean(busy) || expired || paused} onClick={state.confirm}>{busy === "confirm" ? "確認中" : "繼續產生，缺漏留空"}</Button>}
                 {working && <Button color="error" startIcon={<CancelIcon />} disabled={Boolean(busy) || state.cancelRequested} onClick={state.cancel}>取消工作</Button>}
-                {job.status === "completed" && <Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button>}
-                {job.status === "completed" && <Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button>}
               </Stack>
+              {job.status === "completed" && <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "minmax(0, 1fr) minmax(0, 1fr)" }, gap: 3 }}>
+                <Box component="section" aria-label="原始文件" sx={{ minWidth: 0 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>原始文件</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere", mb: 2 }}>{job.original_filename || "未記錄原文件名"}</Typography><Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button></Box>
+                <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, borderLeft: { md: "1px solid" }, borderTop: { xs: "1px solid", md: 0 }, borderColor: "divider", pl: { md: 3 }, pt: { xs: 3, md: 0 } }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>簡報成果</Typography><OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} /><Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button></Box>
+              </Box>}
             </>
           )}
         </Box>
-      </Box>
+      )}
     </Box>
   );
 }

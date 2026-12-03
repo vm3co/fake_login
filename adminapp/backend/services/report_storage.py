@@ -322,7 +322,7 @@ class ReportStorage:
             registered = True
             filename = report_filename(row['original_filename'])
             download = DownloadLease(self, lease_id, stream, handle, size,
-                                     filename if source else filename[:-5] + '.pptx', source=source)
+                                     filename if source else row['output_filename'] or filename[:-5] + '.pptx', source=source)
             yield download
         finally:
             if download is not None:

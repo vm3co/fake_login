@@ -8,7 +8,7 @@ from backend.core.report_runtime_contract import ReportRuntimeConfig, report_dat
 
 
 async def prepare_report_schema(connection, concurrency):
-    from backend.repository.report_storage_schema import DOCUMENT_VERSION, MIGRATION_VERSION, STORAGE_LOCK, migrate_report_documents, migrate_report_storage
+    from backend.repository.report_storage_schema import DOCUMENT_VERSION, OUTPUT_NAME_VERSION, MIGRATION_VERSION, STORAGE_LOCK, migrate_report_documents, migrate_report_storage
     from backend.repository.report_runtime_schema import RUNTIME_VERSION, migrate_report_runtime
     from backend.repository.report_operations_schema import OPERATIONS_VERSION, migrate_report_operations
 
@@ -29,7 +29,8 @@ async def prepare_report_schema(connection, concurrency):
         raise ValueError('report_schema_requires_explicit_migration')
     versions = set((await connection.execute(text('SELECT version FROM report_storage_schema_versions'))).scalars())
     if versions not in ({MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION},
-                        {MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION, DOCUMENT_VERSION}):
+                        {MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION, DOCUMENT_VERSION},
+                        {MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION, DOCUMENT_VERSION, OUTPUT_NAME_VERSION}):
         raise ValueError('report_schema_requires_explicit_migration')
     await migrate_report_documents(connection)
 
@@ -55,9 +56,9 @@ async def start_report_runtime(app):
             async with engine.begin() as connection:
                 await prepare_report_schema(connection, config.concurrency)
         async with engine.connect() as connection:
-            from backend.repository.report_storage_schema import DOCUMENT_VERSION
+            from backend.repository.report_storage_schema import OUTPUT_NAME_VERSION
             exists = await connection.scalar(text('SELECT version FROM report_storage_schema_versions WHERE version=:version'),
-                                              {'version': DOCUMENT_VERSION})
+                                              {'version': OUTPUT_NAME_VERSION})
             if exists is None:
                 raise ValueError('report_schema_missing')
         store.sessions = async_sessionmaker(engine, expire_on_commit=False)

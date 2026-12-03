@@ -59,6 +59,11 @@ class RenameInput(BaseModel):
     display_name: str = Field(min_length=1, max_length=200)
 
 
+class OutputNameInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    output_filename: str = Field(min_length=1, max_length=200)
+
+
 def report_error(error):
     code = str(error)
     if code in ('storage_unavailable', 'invalid_storage_id'):
@@ -71,7 +76,7 @@ def report_error(error):
         return HTTPException(429, detail=code)
     if code in ('confirmation_expired', 'artifact_unavailable'):
         return HTTPException(410, detail=code)
-    if code in ('unsupported_document', 'missing_confirmation_required', 'invalid_report_name'):
+    if code in ('unsupported_document', 'missing_confirmation_required', 'invalid_report_name', 'invalid_output_filename'):
         return HTTPException(422, detail=code)
     if code == 'report_not_accepting':
         return HTTPException(503, detail=code)
@@ -147,6 +152,10 @@ def get_router(authenticate=report_user):
     @router.patch('/{job_id}')
     async def rename(job_id: str, body: RenameInput, user=Depends(authenticate), service=Depends(runtime)):
         return await call(service.queue.rename(user, job_id, body.display_name))
+
+    @router.patch('/{job_id}/output-name')
+    async def rename_output(job_id: str, body: OutputNameInput, user=Depends(authenticate), service=Depends(runtime)):
+        return await call(service.queue.rename_output(user, job_id, body.output_filename))
 
     @router.post('/{job_id}/confirm')
     async def confirm(job_id: str, body: ConfirmationInput, user=Depends(authenticate), service=Depends(runtime)):

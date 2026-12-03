@@ -48,7 +48,7 @@ try {
   cli("readonly");
   await page.getByRole("button", { name: "重新整理工作狀態", exact: true }).click();
   await page.getByText("暫停接收新工作與缺漏確認，既有簡報仍可於期限內下載。", { exact: true }).waitFor();
-  assert.ok(await page.getByRole("button", { name: "上傳並轉換", exact: true }).isDisabled());
+  assert.equal(await page.getByRole("button", { name: "上傳並轉換", exact: true }).count(), 0);
   assert.ok(await download.isEnabled());
   const saving = page.waitForEvent("download");
   await download.click();
@@ -58,6 +58,7 @@ try {
   cli("active");
   await page.getByRole("button", { name: "重新整理工作狀態", exact: true }).click();
   await page.getByText("暫停接收新工作與缺漏確認，既有簡報仍可於期限內下載。", { exact: true }).waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "新增轉換", exact: true }).click();
   await page.locator("input[type=file]").setInputFiles({ name: "missing.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", buffer: await readFile("/tmp/dpt010-acceptance/final-artifacts/missing.docx") });
   await page.getByRole("button", { name: "上傳並轉換", exact: true }).click();
   const confirm = page.getByRole("button", { name: "繼續產生，缺漏留空", exact: true });

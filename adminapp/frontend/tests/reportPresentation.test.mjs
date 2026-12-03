@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canUseReports, reportSessionKey, clearReportSession, readReportJobs, saveReportJobs,
-  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName
+  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName, droppedReportFile, reportJobError, validOutputName
 } from "../src/app/views/report-presentations/reportPresentation.js";
 
 const identifier = "12345678-1234-1234-1234-123456789012";
@@ -83,4 +83,26 @@ test("job names and both downloads use original filename rather than renamed lab
   await client.download(identifier, "signal", true);
   assert.equal(calls[1][0], `/api/report-presentations/${identifier}/source`);
   await assert.rejects(validatePresentationDownload({ headers: { "content-type": REPORT_MIME }, data: new Blob(["PKxx"]) }, true));
+});
+
+test("drop zone rejects folders and multiple files and never bypasses file limits", () => {
+  const file = { name: "report.docx", size: 20 };
+  assert.equal(droppedReportFile({ files: [file] }).file, file);
+  assert.ok(droppedReportFile({ files: [file, file] }).error);
+  assert.ok(droppedReportFile({ files: [], items: [{ webkitGetAsEntry: () => ({ isDirectory: true }) }] }).error);
+  assert.ok(droppedReportFile({ files: [{ name: "bad.txt", size: 1 }] }).error);
+  assert.ok(droppedReportFile({ files: [{ name: "large.docx", size: 21 * 1024 ** 2 }] }).error);
+});
+
+test("cancelled jobs have no conversion error and output names are independent", async () => {
+  assert.equal(reportJobError({ status: "cancelled", error_code: "cancel_requested" }), null);
+  assert.ok(reportJobError({ status: "failed", error_code: "conversion_timeout" }));
+  assert.equal(reportDownloadName({ original_filename: "source.docx", output_filename: "簡報.pptx" }), "簡報.pptx");
+  assert.equal(reportDownloadName({ original_filename: "source.docx", output_filename: "簡報.pptx" }, true), "source.docx");
+  for (const value of ["", "../file", "bad/name", "bad\\name", "a\nb", "x".repeat(181)]) assert.ok(!validOutputName(value));
+  assert.ok(validOutputName("年度 簡報"));
+  const calls = [];
+  const client = reportClient({ patch: async (...args) => { calls.push(args); return { data: {} }; } });
+  await client.renameOutput(identifier, "簡報", "signal");
+  assert.deepEqual(calls[0].slice(0, 2), [`/api/report-presentations/${identifier}/output-name`, { output_filename: "簡報" }]);
 });

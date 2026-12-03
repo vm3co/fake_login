@@ -4,7 +4,7 @@ from uuid import uuid4
 from sqlalchemy import func, insert, select, text, update
 
 from backend.core.report_presentation_contract import owner_from_authenticated_user
-from backend.core.report_runtime_contract import report_filename, report_display_name
+from backend.core.report_runtime_contract import report_filename, report_display_name, report_output_filename
 from backend.repository.report_runtime_schema import report_jobs as jobs, runtime_settings
 from backend.repository.report_operations_schema import report_operations
 from backend.repository.report_storage_schema import DOCUMENT_VERSION, report_files as files
@@ -96,7 +96,7 @@ class ReportQueue:
     async def owned(self, session, user, job_id):
         owner = owner_from_authenticated_user(user)
         storage_id(job_id)
-        row = (await session.execute(select(jobs, files.c.original_filename, files.c.display_name, files.c.source_sha256, files.c.parse_revision,
+        row = (await session.execute(select(jobs, files.c.original_filename, files.c.display_name, files.c.output_filename, files.c.source_sha256, files.c.parse_revision,
                     files.c.missing_items, files.c.confirmation_accepted_at, files.c.contract_version,
                     files.c.template_version)
                     .join(files, files.c.storage_id == jobs.c.storage_id)
@@ -119,8 +119,9 @@ class ReportQueue:
             result = {'job_id': job_id, 'status': row['state'], 'stage': row['stage'],
                       'original_filename': row['original_filename'],
                       'display_name': row['display_name'] or row['original_filename'],
+                      'output_filename': row['output_filename'] or report_filename(row['original_filename'])[:-5] + '.pptx',
                       'service_mode': await self.mode(session),
-                      'error_code': row['error_code'], 'queue_position': position,
+                      'error_code': None if row['state'] == 'cancelled' else row['error_code'], 'queue_position': position,
                       'ahead_count': position - 1 if position else None,
                       'contract_version': row['contract_version'], 'template_version': row['template_version'],
                       'created_at': row['created_at'], 'updated_at': row['updated_at'],
@@ -137,6 +138,13 @@ class ReportQueue:
             row = await self.owned(session, user, job_id)
             await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(display_name=name))
         return {'job_id': job_id, 'display_name': name}
+
+    async def rename_output(self, user, job_id, filename):
+        filename = report_output_filename(filename)
+        async with self.store.transaction() as session:
+            row = await self.owned(session, user, job_id)
+            await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(output_filename=filename))
+        return {'job_id': job_id, 'output_filename': filename}
 
     async def identifier(self, user, job_id):
         async with self.store.transaction() as session:
@@ -215,6 +223,8 @@ class ReportQueue:
                     continue
                 values = {'state': mapped, 'stage': mapped, 'claimed_by': None,
                           'updated_at': await self.store.now(session)}
-                if row['job_id'] == job_id and error_code:
+                if mapped == 'cancelled':
+                    values['error_code'] = None
+                elif row['job_id'] == job_id and error_code:
                     values['error_code'] = error_code
                 await session.execute(update(jobs).where(jobs.c.job_id == row['job_id']).values(**values))

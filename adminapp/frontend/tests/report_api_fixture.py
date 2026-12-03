@@ -49,7 +49,7 @@ async def report_owner(request: Request):
 async def lifespan(app):
     address = os.environ['DPT_STORAGE_TEST_DATABASE_URL']
     url = make_url(address)
-    if url.database != 'dpt_storage_test' or url.host not in ('dpt009-postgres', 'dpt-documents-postgres'):
+    if url.database != 'dpt_storage_test' or url.host not in ('dpt009-postgres', 'dpt-documents-postgres', 'dpt-ui-postgres'):
         raise RuntimeError('Refusing non-fixture database')
     engine = create_async_engine(address)
     with tempfile.TemporaryDirectory(prefix='dpt009-private-') as directory:

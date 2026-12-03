@@ -18,6 +18,7 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
   const alive = useRef(false);
   const operation = useRef(null);
   const polling = useRef(null);
+  const unknownCancellation = useRef(false);
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
 
@@ -32,17 +33,16 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
 
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all(ids.map(async identifier => {
-      try { return await api.status(identifier, controller.signal); } catch { return null; }
-    })).then(values => {
-      if (controller.signal.aborted) return;
-      setJobs(previous => ({ ...previous, ...Object.fromEntries(values.filter(Boolean).map(value => [value.job_id, value])) }));
-    });
+    for (const identifier of ids) {
+      api.status(identifier, controller.signal).then(value => {
+        if (!controller.signal.aborted) setJobs(previous => ({ ...previous, [value.job_id]: value }));
+      }).catch(() => {});
+    }
     return () => controller.abort();
   }, [ids, refresh]);
 
   useEffect(() => {
-    setJob(null);
+    setJob(previous => previous?.job_id === selected ? previous : null);
     setError("");
     setExpired(false);
     if (!selected) return;
@@ -56,6 +56,11 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
         setJob(value);
         setJobs(previous => ({ ...previous, [value.job_id]: value }));
         setError("");
+        if (unknownCancellation.current && ["cancelled", "completed"].includes(value.status)) {
+          unknownCancellation.current = false;
+          setActionError("");
+          setUncertain(false);
+        }
         if (!ACTIVE_STATES.has(value.status)) setCancelRequested(false);
         if (ACTIVE_STATES.has(value.status)) timer = setTimeout(poll, 2000);
       } catch (failure) {
@@ -85,25 +90,30 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     setActionError("");
     setUncertain(false);
     setCancelRequested(false);
+    unknownCancellation.current = false;
     setRefresh(value => value + 1);
   }
 
   async function act(name, run) {
-    if (operation.current) return;
+    if (operation.current) return false;
     const controller = new AbortController();
     operation.current = controller;
     polling.current?.abort();
     setBusy(name);
     setActionError("");
     setUncertain(false);
+    unknownCancellation.current = false;
     try {
       await run(controller.signal);
+      return true;
     } catch (failure) {
       if (!alive.current || controller.signal.aborted) return;
       if (failure.response?.status === 401) unauthorized.current();
-      const unknown = name === "upload" && (!failure.response || failure.response.status >= 500) && !["report_feature_disabled", "report_not_accepting"].includes(failure.response?.data?.detail);
+      const unknown = ["upload", "cancel"].includes(name) && (!failure.response || failure.response.status >= 500) && !["report_feature_disabled", "report_not_accepting"].includes(failure.response?.data?.detail);
+      unknownCancellation.current = name === "cancel" && unknown;
       setUncertain(unknown);
-      setActionError(unknown ? "連線中斷或伺服器未回覆，無法確認工作是否已建立；未自動重新上傳。" : reportMessage(failure));
+      setActionError(unknown ? name === "cancel" ? "取消請求未獲確認，正在重新查詢工作狀態；未自動重送取消。" : "連線中斷或伺服器未回覆，無法確認工作是否已建立；未自動重新上傳。" : reportMessage(failure));
+      return false;
     } finally {
       if (operation.current === controller) operation.current = null;
       if (alive.current) {
@@ -135,7 +145,10 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     if (!job) return;
     return act("cancel", async signal => {
       const result = await api.cancel(selected, signal);
-      if (!signal.aborted && alive.current) setCancelRequested(result.status === "cancel_requested");
+      if (!signal.aborted && alive.current) {
+        setCancelRequested(result.status === "cancel_requested");
+        if (result.status !== "cancel_requested") setJob(previous => ({ ...previous, status: result.status === "ready" ? "completed" : result.status }));
+      }
     });
   }
 
@@ -146,6 +159,16 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
       if (!alive.current || signal.aborted) return;
       setJob(previous => ({ ...previous, display_name: value.display_name }));
       setJobs(previous => ({ ...previous, [selected]: { ...previous[selected], display_name: value.display_name } }));
+    });
+  }
+
+  async function renameOutput(name) {
+    if (!job) return false;
+    return act("output-name", async signal => {
+      const value = await api.renameOutput(selected, name, signal);
+      if (!alive.current || signal.aborted) return;
+      setJob(previous => ({ ...previous, output_filename: value.output_filename }));
+      setJobs(previous => ({ ...previous, [selected]: { ...previous[selected], output_filename: value.output_filename } }));
     });
   }
 
@@ -166,5 +189,5 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
   }
 
   return { ids, jobs, selected, job, busy, error: actionError || error, uncertain, expired, cancelRequested,
-    choose, upload, confirm, cancel, rename, download, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
+    choose, upload, confirm, cancel, rename, renameOutput, download, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
 }

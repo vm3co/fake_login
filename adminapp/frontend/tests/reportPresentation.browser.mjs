@@ -6,8 +6,8 @@ import path from "node:path";
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.DPT_PLAYWRIGHT_MODULE || "playwright");
 const base = process.env.DPT_REPORT_UI_URL || "http://127.0.0.1:15173";
-assert.equal(new URL(base).origin, "http://127.0.0.1:15173", "Refusing non-fixture UI");
-const output = "/tmp/dpt009-browser-results";
+assert.ok(["http://127.0.0.1:15173", "http://127.0.0.1:15174"].includes(new URL(base).origin), "Refusing non-fixture UI");
+const output = "/tmp/dpt-ui-regression";
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 let passed = 0;
@@ -38,6 +38,7 @@ async function open(page, customer = true) {
 }
 
 async function file(page, kind = "normal") {
+  if (!await page.locator("input[type=file]").count()) await page.getByRole("button", { name: "新增轉換", exact: true }).click();
   const response = await page.context().request.get(base + `/__fixtures__/${kind}.docx`);
   assert.equal(response.status(), 200);
   await page.locator("input[type=file]").setInputFiles({ name: kind + ".docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", buffer: await response.body() });
@@ -49,7 +50,7 @@ const refresh = page => page.getByRole("button", { name: "重新整理工作狀�
 const id = "11111111-1111-1111-1111-111111111111";
 const otherId = "22222222-2222-2222-2222-222222222222";
 const statusPath = "**/api/report-presentations/";
-const status = (changes = {}) => ({ job_id: id, status: "queued", stage: "queued", queue_position: 1, ahead_count: 0, created_at: new Date().toISOString(), missing_items: [], downloadable: false, ...changes });
+const status = (changes = {}) => ({ job_id: id, display_name: "測試工作一", original_filename: "normal.docx", status: "queued", stage: "queued", queue_position: 1, ahead_count: 0, created_at: new Date().toISOString(), missing_items: [], downloadable: false, ...changes });
 
 try {
   const customer = await session("customer-a");
@@ -88,9 +89,14 @@ try {
   });
   await check("mobile layout fits and file selection remains keyboard reachable", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    await page.locator("input[type=file]").focus();
-    assert.ok(await page.locator("input[type=file]").evaluate(element => element === document.activeElement));
+    await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
+    await page.getByRole("button", { name: "新增轉換", exact: true }).click();
+    const choose = page.getByRole("button", { name: "選擇 DOCX", exact: true });
+    await choose.focus();
+    assert.ok(await choose.evaluate(element => element === document.activeElement));
+    await page.getByRole("combobox", { name: "目前工作", exact: true }).click();
+    await page.getByRole("option", { name: "missing.docx", exact: true }).click();
+    await download(page).waitFor();
     await page.screenshot({ path: path.join(output, "customer-mobile.png"), fullPage: true });
   });
   await check("download error persists and never emits a download", async () => {
@@ -108,7 +114,7 @@ try {
     assert.deepEqual(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith("report-presentations:"))), []);
     const sibling = await session("customer-b");
     await open(sibling.page);
-    assert.ok(await sibling.page.getByText("尚無轉換工作", { exact: true }).isVisible());
+    assert.ok(await sibling.page.getByRole("heading", { name: "上傳報告", exact: true }).isVisible());
     const results = await sibling.page.evaluate(async identifier => {
       const headers = { Authorization: "Bearer " + localStorage.getItem("accessToken") };
       return Promise.all(["", "/download"].map(async suffix => (await fetch("/api/report-presentations/" + identifier + suffix, { headers })).status));
@@ -125,10 +131,16 @@ try {
   let reads = 0;
   let writes = 0;
   let uploadMode = "success";
+  let cancelMode = "success";
   await view.route(statusPath + "**", async route => {
     const url = route.request().url();
     if (url.endsWith("/cancel")) {
-      value = status({ status: "cancelled", stage: "cancelled" });
+      if (cancelMode === "completed") {
+        value = status({ status: "completed", stage: "completed" });
+        return route.fulfill({ json: { status: "ready" } });
+      }
+      if (cancelMode === "network") return route.abort("failed");
+      value = status({ status: "cancelled", stage: "cancelled", error_code: "cancel_requested" });
       return route.fulfill({ json: { status: "cancel_requested" } });
     }
     reads++;
@@ -172,11 +184,36 @@ try {
     await view.getByText("等待第 2 件，前方 1 件", { exact: true }).waitFor();
     await view.getByRole("button", { name: "取消工作", exact: true }).click();
     await view.getByText("已取消", { exact: true }).waitFor();
+    assert.equal(await view.getByText("暫時無法完成操作，請稍後重新整理工作狀態。", { exact: true }).count(), 0);
     const stopped = reads;
     await new Promise(resolve => setTimeout(resolve, 2300));
     assert.equal(reads, stopped);
   });
+  await check("cancel racing with completion displays actual completed state", async () => {
+    value = status({ status: "running", stage: "parsing" });
+    cancelMode = "completed";
+    await refresh(view);
+    await view.getByRole("button", { name: "取消工作", exact: true }).click();
+    await view.getByText("轉換完成", { exact: true }).waitFor();
+    assert.equal(await view.getByText("已取消", { exact: true }).count(), 0);
+    cancelMode = "success";
+  });
+  await check("uncertain cancellation warns until refreshed terminal state confirms outcome", async () => {
+    value = status({ status: "running", stage: "parsing" });
+    cancelMode = "network";
+    await refresh(view);
+    await view.getByRole("button", { name: "取消工作", exact: true }).click();
+    const warning = view.getByText("取消請求未獲確認，正在重新查詢工作狀態；未自動重送取消。", { exact: true });
+    await warning.waitFor();
+    assert.equal(await view.getByText("已取消", { exact: true }).count(), 0);
+    value = status({ status: "cancelled", error_code: "cancel_requested" });
+    await refresh(view);
+    await view.getByText("已取消", { exact: true }).waitFor();
+    await warning.waitFor({ state: "hidden" });
+    cancelMode = "success";
+  });
   await check("disabled and network uncertainty persist without auto resend", async () => {
+    await file(view);
     uploadMode = "disabled";
     await upload(view);
     await view.getByText("報告轉簡報功能尚未啟用。", { exact: true }).waitFor();
@@ -184,9 +221,12 @@ try {
     await upload(view);
     const message = view.getByText("連線中斷或伺服器未回覆，無法確認工作是否已建立；未自動重新上傳。", { exact: true });
     await message.waitFor();
+    assert.equal(writes, 3);
+    await view.getByRole("combobox", { name: "目前工作", exact: true }).click();
+    await view.getByRole("option", { name: "測試工作一", exact: true }).click();
     await refresh(view);
     await view.getByText("已取消", { exact: true }).waitFor();
-    assert.ok(await message.isVisible());
+    await message.waitFor({ state: "hidden" });
     assert.equal(writes, 3);
   });
   await check("expiry disables download and failed conversion uses safe text", async () => {
@@ -209,12 +249,12 @@ try {
       await gate;
       await route.fulfill({ json: status({ status: "failed", error_code: "source_integrity" }) }).catch(() => {});
     });
-    await view.route(statusPath + otherId, route => route.fulfill({ json: status({ job_id: otherId, status: "completed", downloadable: false }) }));
+    await view.route(statusPath + otherId, route => route.fulfill({ json: status({ job_id: otherId, display_name: "測試工作二", status: "completed", downloadable: false }) }));
     await view.evaluate(({ first, second }) => sessionStorage.setItem('report-presentations:["user","internal"]', JSON.stringify([first, second])), { first: id, second: otherId });
     await view.reload({ waitUntil: "domcontentloaded" });
     await waiting;
-    await view.getByRole("combobox", { name: "工作", exact: true }).click();
-    await view.getByRole("option", { name: "工作 22222222", exact: true }).click();
+    await view.getByRole("combobox", { name: "目前工作", exact: true }).click();
+    await view.getByRole("option", { name: "測試工作二", exact: true }).click();
     await view.getByText("轉換完成", { exact: true }).waitFor();
     release();
     await new Promise(resolve => setTimeout(resolve, 100));

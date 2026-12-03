@@ -56,6 +56,14 @@ export function validateReportFile(file) {
   return null;
 }
 
+export function droppedReportFile(transfer) {
+  const items = Array.from(transfer.items || []);
+  if (items.some(item => item.webkitGetAsEntry?.()?.isDirectory)) return { error: "不能上傳資料夾，請選擇單一 DOCX 文件。" };
+  const files = Array.from(transfer.files || []);
+  if (files.length !== 1 || items.some(item => item.kind !== "file")) return { error: "一次只能選擇一份 DOCX 文件。" };
+  return { file: files[0], error: validateReportFile(files[0]) };
+}
+
 export function reportMessage(error) {
   const code = error?.response?.data?.detail || error?.code;
   const messages = {
@@ -77,7 +85,8 @@ export function reportMessage(error) {
     source_integrity: "來源文件完整性檢查失敗，請重新上傳。",
     confirmation_changed: "重新解析結果已變更，請重新上傳並確認。",
     download_invalid: "下載內容不是有效的 Office 文件，未儲存檔案。",
-    invalid_report_name: "工作名稱須為 1 至 200 個字，且不能包含換行或控制字元。"
+    invalid_report_name: "工作名稱須為 1 至 200 個字，且不能包含換行或控制字元。",
+    invalid_output_filename: "簡報檔名須為 1 至 180 個字，且不能包含路徑或特殊符號。"
   };
   if (error?.response?.status === 401) return "登入已過期，請重新登入。";
   return messages[code] || "暫時無法完成操作，請稍後重新整理工作狀態。";
@@ -101,10 +110,18 @@ export function validReportName(value) {
 }
 
 export function reportDownloadName(job, source = false) {
-  const name = (job?.original_filename || "report.docx").replaceAll("\\", "/").split("/").at(-1)
+  const name = ((!source && job?.output_filename) || job?.original_filename || "report.docx").replaceAll("\\", "/").split("/").at(-1)
     .split("").map(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127 ? "_" : character).join("")
     .replace(/[<>:"|?*]/g, "_");
-  return name.replace(/\.docx$/i, "") + (source ? ".docx" : ".pptx");
+  return name.replace(source ? /\.docx$/i : /\.(docx|pptx)$/i, "") + (source ? ".docx" : ".pptx");
+}
+
+export function validOutputName(value) {
+  return validReportName(value) && value.trim().length <= 180 && !/[\\/<>:"|?*]/.test(value) && Boolean(value.trim().replace(/^[. ]+|[. ]+$/g, ""));
+}
+
+export function reportJobError(job) {
+  return job?.error_code && job.status !== "cancelled" ? reportMessage({ code: job.error_code }) : null;
 }
 
 export async function validatePresentationDownload(response, source = false) {
@@ -143,6 +160,9 @@ export function reportClient(client = axios) {
     },
     async rename(identifier, name, signal) {
       return (await client.patch(path(identifier), { display_name: name }, { signal })).data;
+    },
+    async renameOutput(identifier, name, signal) {
+      return (await client.patch(path(identifier, "/output-name"), { output_filename: name }, { signal })).data;
     },
     async download(identifier, signal, source = false) {
       try {

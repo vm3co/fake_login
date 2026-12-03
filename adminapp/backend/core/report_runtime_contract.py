@@ -64,6 +64,14 @@ def report_display_name(value):
     return value.strip()
 
 
+def report_output_filename(value):
+    name = report_display_name(value)
+    stem = re.sub(r'\.pptx$', '', name, flags=re.IGNORECASE).strip(' .')
+    if not stem or len(stem) > 180 or re.search(r'[\\/<>:"|?*]', stem):
+        raise ValueError('invalid_output_filename')
+    return stem + '.pptx'
+
+
 def bind_accepted_confirmation(report, saved):
     if not saved or not saved.get('confirmation_accepted_at'):
         return report, None
