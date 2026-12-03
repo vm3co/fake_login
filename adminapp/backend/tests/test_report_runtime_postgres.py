@@ -23,7 +23,7 @@ from backend.core.report_presentation_generator import generate_presentation
 from backend.core.report_runtime_contract import ReportRuntimeConfig
 from backend.repository.report_runtime_schema import migrate_report_runtime, report_jobs, runtime_settings
 from backend.repository.report_operations_schema import migrate_report_operations
-from backend.repository.report_storage_schema import migrate_report_storage, report_files
+from backend.repository.report_storage_schema import DOCUMENT_VERSION, migrate_report_documents, migrate_report_storage, report_files
 from backend.services.report_private_files import StorageError
 from backend.services.report_queue import ReportQueue
 from backend.services.report_runtime import ReportRuntime
@@ -54,6 +54,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await migrate_report_storage(connection)
             await migrate_report_runtime(connection)
             await migrate_report_operations(connection)
+            await migrate_report_documents(connection)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / 'reports'
@@ -196,7 +197,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_idempotent_and_upload_registration_rollback(self):
         async with self.engine.begin() as connection:
             await migrate_report_runtime(connection)
-            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 3)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 4)
         async def fail_registration(*arguments):
             raise RuntimeError('simulated database registration failure')
         with self.assertRaises(RuntimeError):
@@ -221,7 +222,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(app.state.report_runtime)
             async with self.engine.begin() as connection:
                 await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version LIKE :version'),
-                                         {'version': '%report_operations_v1'})
+                                         {'version': '%report_documents_v1'})
             self.assertIsNone(await start_report_runtime(app))
         self.assertIsNone(app.state.report_runtime)
 
@@ -264,6 +265,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.execute(text('DROP TABLE report_operations'))
             await connection.execute(text("DELETE FROM report_storage_schema_versions WHERE version LIKE '%report_operations_v1'"))
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
             await connection.execute(update(runtime_settings).values(schema_version=RUNTIME_VERSION))
         app = SimpleNamespace(state=SimpleNamespace())
         environment = {'REPORT_PRESENTATION_ENABLED': 'true', 'REPORT_PRESENTATION_AUTO_SETUP': 'true',
@@ -285,7 +287,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
                 patch('backend.services.report_bootstrap.create_async_engine', return_value=self.engine):
             self.assertIsNone(await start_report_runtime(app))
         async with self.engine.begin() as connection:
-            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 4)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 5)
             self.assertEqual(await connection.scalar(text('SELECT mode FROM report_operations')), 'active')
 
     async def test_global_drain_readonly_and_atomic_admission(self):
@@ -331,17 +333,51 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.queue.operation_status())['mode'], 'active')
 
     async def test_operations_migration_blocks_old_worker_and_unknown_upgrade(self):
-        from backend.repository.report_operations_schema import OPERATIONS_VERSION
         async with self.store.transaction() as session:
             await session.execute(update(runtime_settings).values(schema_version='unknown_future_version'))
         with self.assertRaisesRegex(ValueError, 'runtime_configuration_mismatch'):
             async with self.engine.begin() as connection:
                 await migrate_report_operations(connection)
         async with self.store.transaction() as session:
-            await session.execute(update(runtime_settings).values(schema_version=OPERATIONS_VERSION))
+            await session.execute(update(runtime_settings).values(schema_version=DOCUMENT_VERSION))
         await self.queue.initialize()
         async with self.engine.begin() as connection:
-            self.assertEqual(await connection.scalar(text('SELECT schema_version FROM report_runtime_settings WHERE id=1')), OPERATIONS_VERSION)
+            self.assertEqual(await connection.scalar(text('SELECT schema_version FROM report_runtime_settings WHERE id=1')), DOCUMENT_VERSION)
+
+    async def test_document_upgrade_preserves_legacy_jobs_mode_and_deadlines(self):
+        from backend.repository.report_operations_schema import OPERATIONS_VERSION
+        from backend.services.report_bootstrap import prepare_report_schema
+        job = await self.queue.submit(self.user, b'legacy')
+        before = await self.queue.status(self.user, job)
+        await self.queue.cancel(self.user, job)
+        await self.queue.set_mode('drain')
+        await self.queue.set_mode('readonly')
+        async with self.engine.begin() as connection:
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
+            await connection.execute(text('ALTER TABLE report_files DROP COLUMN original_filename, DROP COLUMN display_name'))
+            await connection.execute(update(runtime_settings).values(schema_version=OPERATIONS_VERSION))
+            await prepare_report_schema(connection, 1)
+            await prepare_report_schema(connection, 1)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 4)
+            self.assertEqual(await connection.scalar(text('SELECT mode FROM report_operations')), 'readonly')
+            self.assertEqual(await connection.scalar(text('SELECT created_at FROM report_jobs WHERE job_id=:job'), {'job': job}), before['created_at'])
+            self.assertIsNone(await connection.scalar(text('SELECT original_filename FROM report_files')))
+
+    async def test_document_upgrade_refuses_running_old_worker(self):
+        from backend.repository.report_operations_schema import OPERATIONS_VERSION
+        job = await self.queue.submit(self.user, b'legacy')
+        async with self.engine.begin() as connection:
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
+            await connection.execute(update(runtime_settings).values(schema_version=OPERATIONS_VERSION))
+            await connection.execute(update(report_files).values(state='processing'))
+        with self.assertRaisesRegex(ValueError, 'runtime_busy'):
+            async with self.engine.begin() as connection:
+                await migrate_report_documents(connection)
+        async with self.engine.begin() as connection:
+            self.assertEqual(await connection.scalar(text('SELECT schema_version FROM report_runtime_settings')), OPERATIONS_VERSION)
+            await connection.execute(update(runtime_settings).values(schema_version=DOCUMENT_VERSION))
+            await connection.execute(update(report_files).values(state='queued'))
+        await self.queue.cancel(self.user, job)
 
     async def test_http_mode_rejection_preserves_owner_download_and_confirmation_deadline(self):
         runtime = ReportRuntime(self.store, ReportRuntimeConfig())
@@ -440,6 +476,69 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.headers['cache-control'], 'no-store')
             async with self.store.transaction() as session:
                 self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_download_leases')), 0)
+
+    async def test_document_names_rename_and_original_download_owner_expiry(self):
+        from urllib.parse import quote
+        source = b'exact original document bytes'
+        name = '年度 測試報告.docx'
+        job = await self.queue.submit(self.user, source, filename=name)
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+        async with await self.client(runtime) as client:
+            headers = {'authorization': 'owner'}
+            status = (await client.get(f'/api/report-presentations/{job}', headers=headers)).json()
+            self.assertEqual(status['display_name'], name)
+            self.assertEqual(status['original_filename'], name)
+            self.assertTrue(status['source_downloadable'])
+            expires = status['expires_at']
+            for token in ('other', 'admin'):
+                self.assertEqual((await client.patch(f'/api/report-presentations/{job}', headers={'authorization': token}, json={'display_name': 'other'})).status_code, 404)
+                self.assertEqual((await client.get(f'/api/report-presentations/{job}/source', headers={'authorization': token})).status_code, 404)
+            for invalid in ('', ' ', 'x' * 201, 'line\nbreak'):
+                self.assertEqual((await client.patch(f'/api/report-presentations/{job}', headers=headers, json={'display_name': invalid})).status_code, 422)
+            await self.queue.set_mode('drain')
+            await self.queue.set_mode('readonly')
+            self.assertEqual((await client.patch(f'/api/report-presentations/{job}', headers=headers, json={'display_name': '可辨識的工作名稱'})).status_code, 200)
+            status = (await client.get(f'/api/report-presentations/{job}', headers=headers)).json()
+            self.assertEqual(status['display_name'], '可辨識的工作名稱')
+            self.assertEqual(status['expires_at'], expires)
+            for action, expected_name in [('download', '年度 測試報告.pptx'), ('source', name)]:
+                response = await client.get(f'/api/report-presentations/{job}/{action}', headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("filename*=UTF-8''" + quote(expected_name, safe=''), response.headers['content-disposition'])
+                self.assertEqual(response.content, source if action == 'source' else self.artifact.content)
+            identifier = await self.queue.identifier(self.user, job)
+            async with self.store.transaction() as session:
+                self.assertEqual(await session.scalar(text('SELECT reserved_bytes FROM report_files')), len(source) + len(self.artifact.content))
+                self.assertEqual(await session.scalar(text('SELECT count(*) FROM report_download_leases')), 0)
+            async with self.store.download(self.user, identifier, source=True) as lease:
+                self.time += timedelta(hours=24)
+                self.assertEqual((await self.store.cleanup())['busy'], 1)
+                self.assertTrue((self.root / identifier / 'source.docx').exists())
+            self.assertEqual((await client.get(f'/api/report-presentations/{job}/source', headers=headers)).status_code, 410)
+            self.assertEqual((await self.store.cleanup())['cleaned'], 1)
+            self.assertFalse((self.root / identifier).exists())
+
+    async def test_legacy_missing_source_is_not_fabricated(self):
+        job = await self.queue.submit(self.user, b'old')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        identifier = await self.queue.identifier(self.user, job)
+        (self.root / identifier / 'source.docx').unlink()
+        async with self.store.transaction() as session:
+            await session.execute(update(report_files).values(original_filename=None, display_name=None))
+        await self.queue.reconcile()
+        status = await self.queue.status(self.user, job)
+        self.assertTrue(status['downloadable'])
+        self.assertFalse(status['source_downloadable'])
+        self.assertIsNone(status['original_filename'])
+        with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
+            async with self.store.download(self.user, identifier, source=True):
+                self.fail('legacy source must not be fabricated')
 
     async def test_real_child_missing_confirmation_and_resume(self):
         document = synthetic_document()

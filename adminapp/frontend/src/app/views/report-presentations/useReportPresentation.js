@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ACTIVE_STATES, readReportJobs, reportClient, reportMessage, saveReportJobs } from "./reportPresentation";
+import { ACTIVE_STATES, readReportJobs, reportClient, reportDownloadName, reportMessage, saveReportJobs } from "./reportPresentation";
 
 const api = reportClient();
 
@@ -7,6 +7,7 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
   const [ids, setIds] = useState(() => readReportJobs(sessionKey));
   const [selected, setSelected] = useState(() => readReportJobs(sessionKey)[0] || "");
   const [job, setJob] = useState(null);
+  const [jobs, setJobs] = useState({});
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
   const [uncertain, setUncertain] = useState(false);
@@ -30,6 +31,17 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    Promise.all(ids.map(async identifier => {
+      try { return await api.status(identifier, controller.signal); } catch { return null; }
+    })).then(values => {
+      if (controller.signal.aborted) return;
+      setJobs(previous => ({ ...previous, ...Object.fromEntries(values.filter(Boolean).map(value => [value.job_id, value])) }));
+    });
+    return () => controller.abort();
+  }, [ids, refresh]);
+
+  useEffect(() => {
     setJob(null);
     setError("");
     setExpired(false);
@@ -42,6 +54,7 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
         const value = await api.status(selected, controller.signal);
         if (controller.signal.aborted) return;
         setJob(value);
+        setJobs(previous => ({ ...previous, [value.job_id]: value }));
         setError("");
         if (!ACTIVE_STATES.has(value.status)) setCancelRequested(false);
         if (ACTIVE_STATES.has(value.status)) timer = setTimeout(poll, 2000);
@@ -126,15 +139,25 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     });
   }
 
-  async function download() {
-    if (!job?.downloadable || expired) return;
-    return act("download", async signal => {
-      const blob = await api.download(selected, signal);
+  async function rename(name) {
+    if (!job) return;
+    return act("rename", async signal => {
+      const value = await api.rename(selected, name, signal);
+      if (!alive.current || signal.aborted) return;
+      setJob(previous => ({ ...previous, display_name: value.display_name }));
+      setJobs(previous => ({ ...previous, [selected]: { ...previous[selected], display_name: value.display_name } }));
+    });
+  }
+
+  async function download(source = false) {
+    if (!(source ? job?.source_downloadable : job?.downloadable) || expired) return;
+    return act(source ? "source" : "download", async signal => {
+      const blob = await api.download(selected, signal, source);
       if (!alive.current || signal.aborted) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = "report.pptx";
+      anchor.download = reportDownloadName(job, source);
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -142,6 +165,6 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     });
   }
 
-  return { ids, selected, job, busy, error: actionError || error, uncertain, expired, cancelRequested,
-    choose, upload, confirm, cancel, download, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
+  return { ids, jobs, selected, job, busy, error: actionError || error, uncertain, expired, cancelRequested,
+    choose, upload, confirm, cancel, rename, download, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
 }

@@ -70,12 +70,15 @@ class StoragePostgresTests(unittest.IsolatedAsyncioTestCase):
                 'SELECT tablename FROM pg_tables WHERE schemaname=:schema'), {'schema': self.schema})).scalars().all()
             self.assertEqual(set(names), {'report_files', 'report_download_leases', 'report_storage_schema_versions'})
 
-    async def test_owner_only_download_and_source_removed(self):
+    async def test_owner_only_download_and_source_retained(self):
         identifier = await self.ready()
         status = await self.store.status(self.user, identifier)
         self.assertTrue(status['downloadable'])
         self.assertEqual(status['expires_at'], self.time + timedelta(hours=24))
-        self.assertFalse((self.root / identifier / 'source.docx').exists())
+        self.assertTrue(status['source_downloadable'])
+        self.assertTrue((self.root / identifier / 'source.docx').exists())
+        async with self.store.download(self.user, identifier, source=True) as download:
+            self.assertEqual(await download.read(), b'synthetic DOCX bytes')
         async with self.store.download(self.user, identifier) as download:
             content = bytearray()
             while chunk := await download.read():
@@ -89,6 +92,9 @@ class StoragePostgresTests(unittest.IsolatedAsyncioTestCase):
                     self.fail('unauthorized')
             with self.assertRaises(StorageError):
                 await self.store.status(user, identifier)
+            with self.assertRaises(StorageError):
+                async with self.store.download(user, identifier, source=True):
+                    self.fail('unauthorized source')
 
     async def test_platform_unknown_and_missing_identity_rejected(self):
         for user in ({}, {'user_type': 'platform_admin', 'acct_uuid': 'platform_admin'},
@@ -102,6 +108,9 @@ class StoragePostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.store.status(self.user, identifier))['downloadable'])
         with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
             async with self.store.download(self.user, identifier):
+                pass
+        with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
+            async with self.store.download(self.user, identifier, source=True):
                 pass
         result = await self.store.cleanup()
         self.assertEqual(result['cleaned'], 1)
@@ -157,7 +166,7 @@ class StoragePostgresTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual((await reopened.cleanup())['recovered'], 1)
                 self.assertTrue((await reopened.status(self.user, identifier))['downloadable'])
-                self.assertFalse((self.root / identifier / 'source.docx').exists())
+                self.assertTrue((self.root / identifier / 'source.docx').exists())
             finally:
                 reopened.close()
 

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert, Box, Button, CircularProgress, Divider, FormControl, InputLabel, MenuItem,
-  Select, Stack, Tooltip, Typography, IconButton, List, ListItem, ListItemText
+  Select, Stack, Tooltip, Typography, IconButton, List, ListItem, ListItemText, TextField
 } from "@mui/material";
 import UploadFileIcon from "@mui/icons-material/UploadFile";
 import DownloadIcon from "@mui/icons-material/Download";
@@ -10,9 +10,10 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import CancelIcon from "@mui/icons-material/Cancel";
 import TaskAltIcon from "@mui/icons-material/TaskAlt";
 import DescriptionIcon from "@mui/icons-material/Description";
+import SaveIcon from "@mui/icons-material/Save";
 import { visuallyHidden } from "@mui/utils";
 import useAuth from "app/hooks/useAuth";
-import { ACTIVE_STATES, canUseReports, reportMessage, reportSessionKey, reportStateLabel, validateReportFile } from "./reportPresentation";
+import { ACTIVE_STATES, canUseReports, reportJobLabel, reportMessage, reportSessionKey, reportStateLabel, validateReportFile, validReportName } from "./reportPresentation";
 import useReportPresentation from "./useReportPresentation";
 
 const labels = {
@@ -40,6 +41,17 @@ function targetLabel(target) {
 
 function dateLabel(value) {
   return value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString("zh-TW", { hour12: false }) : "--";
+}
+
+function JobNameField({ job, busy, onRename }) {
+  const [name, setName] = useState(job.display_name || job.original_filename || "");
+  const invalid = !validReportName(name);
+  return (
+    <Box component="form" onSubmit={event => { event.preventDefault(); if (!invalid && !busy) onRename(name.trim()); }} sx={{ display: "flex", gap: 1, alignItems: "flex-start", mb: 2, minWidth: 0 }}>
+      <TextField label="工作名稱" size="small" fullWidth value={name} onChange={event => setName(event.target.value)} disabled={Boolean(busy)} inputProps={{ maxLength: 200 }} error={Boolean(name) && invalid} />
+      <Tooltip title="儲存工作名稱"><span><IconButton type="submit" aria-label="儲存工作名稱" disabled={Boolean(busy) || invalid || name.trim() === job.display_name}><SaveIcon /></IconButton></span></Tooltip>
+    </Box>
+  );
 }
 
 function ReportWorkspace({ sessionKey, onUnauthorized }) {
@@ -95,8 +107,8 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
           {state.ids.length > 0 && (
             <FormControl fullWidth size="small" sx={{ mb: 2 }}>
               <InputLabel id="report-job-label">工作</InputLabel>
-              <Select labelId="report-job-label" label="工作" value={state.selected} onChange={event => state.choose(event.target.value)} disabled={Boolean(busy)}>
-                {state.ids.map(identifier => <MenuItem key={identifier} value={identifier}>工作 {identifier.slice(0, 8)}</MenuItem>)}
+              <Select labelId="report-job-label" label="工作" value={state.selected} onChange={event => state.choose(event.target.value)} disabled={Boolean(busy)} sx={{ "& .MuiSelect-select": { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} MenuProps={{ PaperProps: { sx: { maxWidth: "calc(100vw - 32px)", "& .MuiMenuItem-root": { whiteSpace: "normal", overflowWrap: "anywhere" } } } }}>
+                {state.ids.map(identifier => <MenuItem key={identifier} value={identifier}>{state.jobs[identifier] ? reportJobLabel(state.jobs[identifier]) : "讀取文件名稱中"}</MenuItem>)}
               </Select>
             </FormControl>
           )}
@@ -105,6 +117,8 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
             !state.error && <Stack direction="row" alignItems="center" spacing={1}><CircularProgress size={18} /><Typography variant="body2">讀取工作狀態中</Typography></Stack>
           ) : (
             <>
+              <JobNameField key={`${job.job_id}:${job.display_name || ""}`} job={job} busy={busy} onRename={state.rename} />
+              {job.original_filename && <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2, overflowWrap: "anywhere" }}>原文件：{job.original_filename}</Typography>}
               <Stack direction="row" alignItems="center" spacing={1} sx={{ minHeight: 32, mb: 1 }} role="status" aria-live="polite">
                 {working && !waiting ? <CircularProgress size={18} /> : job.status === "completed" && !expired ? <TaskAltIcon color="success" /> : null}
                 <Typography sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>{expired ? "已到期" : state.cancelRequested ? "取消中" : reportStateLabel(job)}</Typography>
@@ -125,7 +139,8 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
               <Stack direction="row" gap={1} flexWrap="wrap">
                 {waiting && <Button variant="contained" startIcon={<TaskAltIcon />} disabled={Boolean(busy) || expired || paused} onClick={state.confirm}>{busy === "confirm" ? "確認中" : "繼續產生，缺漏留空"}</Button>}
                 {working && <Button color="error" startIcon={<CancelIcon />} disabled={Boolean(busy) || state.cancelRequested} onClick={state.cancel}>取消工作</Button>}
-                {job.status === "completed" && <Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={state.download}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button>}
+                {job.status === "completed" && <Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button>}
+                {job.status === "completed" && <Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button>}
               </Stack>
             </>
           )}

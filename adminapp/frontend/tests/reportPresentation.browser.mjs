@@ -65,7 +65,7 @@ try {
     const saving = page.waitForEvent("download");
     await download(page).click();
     const saved = await saving;
-    assert.equal(saved.suggestedFilename(), "report.pptx");
+    assert.equal(saved.suggestedFilename(), "normal.pptx");
     const artifact = path.join(output, "normal.pptx");
     await saved.saveAs(artifact);
     assert.deepEqual([...((await readFile(artifact)).subarray(0, 4))], [80, 75, 3, 4]);

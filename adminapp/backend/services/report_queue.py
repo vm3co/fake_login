@@ -4,9 +4,10 @@ from uuid import uuid4
 from sqlalchemy import func, insert, select, text, update
 
 from backend.core.report_presentation_contract import owner_from_authenticated_user
+from backend.core.report_runtime_contract import report_filename, report_display_name
 from backend.repository.report_runtime_schema import report_jobs as jobs, runtime_settings
-from backend.repository.report_operations_schema import OPERATIONS_VERSION, report_operations
-from backend.repository.report_storage_schema import report_files as files
+from backend.repository.report_operations_schema import report_operations
+from backend.repository.report_storage_schema import DOCUMENT_VERSION, report_files as files
 from backend.services.report_private_files import StorageError, storage_id
 
 
@@ -22,8 +23,8 @@ class ReportQueue:
             if setting is None:
                 await self.mode(session)
                 await session.execute(insert(runtime_settings).values(
-                    id=1, concurrency=self.concurrency, schema_version=OPERATIONS_VERSION))
-            elif setting['concurrency'] != self.concurrency or setting['schema_version'] != OPERATIONS_VERSION:
+                    id=1, concurrency=self.concurrency, schema_version=DOCUMENT_VERSION))
+            elif setting['concurrency'] != self.concurrency or setting['schema_version'] != DOCUMENT_VERSION:
                 raise StorageError('runtime_configuration_mismatch')
             else:
                 await self.mode(session)
@@ -75,27 +76,27 @@ class ReportQueue:
             setting = (await session.execute(select(runtime_settings))).mappings().first()
             if setting is None:
                 await session.execute(insert(runtime_settings).values(
-                    id=1, concurrency=concurrency, schema_version=OPERATIONS_VERSION))
+                    id=1, concurrency=concurrency, schema_version=DOCUMENT_VERSION))
             else:
-                if setting['schema_version'] != OPERATIONS_VERSION:
+                if setting['schema_version'] != DOCUMENT_VERSION:
                     raise StorageError('runtime_configuration_mismatch')
                 await session.execute(update(runtime_settings).where(runtime_settings.c.id == 1).values(
                     concurrency=concurrency))
 
-    async def submit(self, user, content):
+    async def submit(self, user, content, filename='report.docx'):
         job_id = str(uuid4())
 
         async def register(session, identifier, now):
             await session.execute(insert(jobs).values(job_id=job_id, storage_id=identifier,
                                                       created_at=now, updated_at=now))
 
-        await self.store.create_upload(user, content, register=register, admit=self.admit)
+        await self.store.create_upload(user, content, register=register, admit=self.admit, filename=report_filename(filename))
         return job_id
 
     async def owned(self, session, user, job_id):
         owner = owner_from_authenticated_user(user)
         storage_id(job_id)
-        row = (await session.execute(select(jobs, files.c.source_sha256, files.c.parse_revision,
+        row = (await session.execute(select(jobs, files.c.original_filename, files.c.display_name, files.c.source_sha256, files.c.parse_revision,
                     files.c.missing_items, files.c.confirmation_accepted_at, files.c.contract_version,
                     files.c.template_version)
                     .join(files, files.c.storage_id == jobs.c.storage_id)
@@ -116,6 +117,8 @@ class ReportQueue:
                     files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds),
                     jobs.c.queue_sequence <= row['queue_sequence']))
             result = {'job_id': job_id, 'status': row['state'], 'stage': row['stage'],
+                      'original_filename': row['original_filename'],
+                      'display_name': row['display_name'] or row['original_filename'],
                       'service_mode': await self.mode(session),
                       'error_code': row['error_code'], 'queue_position': position,
                       'ahead_count': position - 1 if position else None,
@@ -125,8 +128,15 @@ class ReportQueue:
                       'source_sha256': row['source_sha256'] if row['state'] == 'awaiting_confirmation' else None,
                       'parse_revision': row['parse_revision'] if row['state'] == 'awaiting_confirmation' else None}
         artifact = await self.store.status(user, row['storage_id'])
-        result.update({key: artifact[key] for key in ('downloadable', 'expires_at', 'confirmation_expires_at')})
+        result.update({key: artifact[key] for key in ('downloadable', 'source_downloadable', 'expires_at', 'confirmation_expires_at')})
         return result
+
+    async def rename(self, user, job_id, name):
+        name = report_display_name(name)
+        async with self.store.transaction() as session:
+            row = await self.owned(session, user, job_id)
+            await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(display_name=name))
+        return {'job_id': job_id, 'display_name': name}
 
     async def identifier(self, user, job_id):
         async with self.store.transaction() as session:
@@ -154,7 +164,7 @@ class ReportQueue:
         try:
             async with self.store.transaction() as session:
                 setting = (await session.execute(select(runtime_settings))).mappings().one()
-                if setting['concurrency'] != self.concurrency or setting['schema_version'] != OPERATIONS_VERSION:
+                if setting['concurrency'] != self.concurrency or setting['schema_version'] != DOCUMENT_VERSION:
                     raise StorageError('runtime_configuration_mismatch')
                 if await self.mode(session) == 'readonly':
                     return None

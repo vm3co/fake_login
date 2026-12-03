@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canUseReports, reportSessionKey, clearReportSession, readReportJobs, saveReportJobs,
-  validateReportFile, validatePresentationDownload, REPORT_MIME, reportClient, reportStateLabel
+  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName
 } from "../src/app/views/report-presentations/reportPresentation.js";
 
 const identifier = "12345678-1234-1234-1234-123456789012";
@@ -65,4 +65,22 @@ test("queue label never invents an ETA or percentage", () => {
   assert.equal(reportStateLabel({ status: "queued", queue_position: 2, ahead_count: 1 }), "等待第 2 件，前方 1 件");
   assert.equal(reportStateLabel({ status: "running", stage: "parsing" }), "解析文件中");
   assert.equal(reportStateLabel({ status: "awaiting_confirmation" }), "等待確認缺漏");
+});
+
+test("job names and both downloads use original filename rather than renamed label", async () => {
+  const job = { original_filename: "年度 測試報告.docx", display_name: "自訂工作名稱" };
+  assert.equal(reportJobLabel(job), "自訂工作名稱");
+  assert.equal(reportDownloadName(job), "年度 測試報告.pptx");
+  assert.equal(reportDownloadName(job, true), "年度 測試報告.docx");
+  assert.equal(reportDownloadName({ original_filename: "UPPER.DOCX" }), "UPPER.pptx");
+  const calls = [];
+  const client = reportClient({
+    patch: async (...args) => { calls.push(args); return { data: { display_name: "renamed" } }; },
+    get: async (...args) => { calls.push(args); return { headers: { "content-type": SOURCE_MIME }, data: new Blob([new Uint8Array([80, 75, 3, 4])]) }; }
+  });
+  await client.rename(identifier, "renamed", "signal");
+  assert.deepEqual(calls[0].slice(0, 2), [`/api/report-presentations/${identifier}`, { display_name: "renamed" }]);
+  await client.download(identifier, "signal", true);
+  assert.equal(calls[1][0], `/api/report-presentations/${identifier}/source`);
+  await assert.rejects(validatePresentationDownload({ headers: { "content-type": REPORT_MIME }, data: new Blob(["PKxx"]) }, true));
 });

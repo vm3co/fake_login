@@ -11,6 +11,7 @@ from io import BytesIO
 OVERLAY = (
     'adminapp/.dockerignore', 'adminapp/Dockerfile', 'adminapp/requirements.txt', 'Dockerfile.nginx.dockerignore',
     'adminapp/backend/repository/report_operations_schema.py',
+    'adminapp/backend/repository/report_storage_schema.py',
     'adminapp/backend/core/report_runtime_contract.py',
     'adminapp/backend/services/report_queue.py', 'adminapp/backend/services/report_storage.py',
     'adminapp/backend/services/report_bootstrap.py', 'adminapp/backend/scripts/report_storage_admin.py',

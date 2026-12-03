@@ -40,7 +40,7 @@ try {
     const saving = page.waitForEvent("download");
     await download.click();
     const saved = await saving;
-    assert.equal(saved.suggestedFilename(), "report.pptx");
+    assert.equal(saved.suggestedFilename(), "acceptance.pptx");
     const name = customer ? "customer" : "internal";
     await saved.saveAs(output + "/" + name + ".pptx");
     assert.deepEqual([...(await readFile(output + "/" + name + ".pptx")).subarray(0, 4)], [80, 75, 3, 4]);

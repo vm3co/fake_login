@@ -12,7 +12,7 @@ from backend.api.report_presentation_api import get_router
 from backend.core.report_runtime_contract import ReportRuntimeConfig
 from backend.repository.report_runtime_schema import migrate_report_runtime
 from backend.repository.report_operations_schema import migrate_report_operations
-from backend.repository.report_storage_schema import migrate_report_storage
+from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_storage
 from backend.services.report_runtime import ReportRuntime
 from backend.services.report_storage import ReportStorage
 from backend.tests.test_report_docx_parser import synthetic_document, document_bytes
@@ -49,7 +49,7 @@ async def report_owner(request: Request):
 async def lifespan(app):
     address = os.environ['DPT_STORAGE_TEST_DATABASE_URL']
     url = make_url(address)
-    if url.database != 'dpt_storage_test' or url.host != 'dpt009-postgres':
+    if url.database != 'dpt_storage_test' or url.host not in ('dpt009-postgres', 'dpt-documents-postgres'):
         raise RuntimeError('Refusing non-fixture database')
     engine = create_async_engine(address)
     with tempfile.TemporaryDirectory(prefix='dpt009-private-') as directory:
@@ -57,6 +57,7 @@ async def lifespan(app):
             await migrate_report_storage(connection)
             await migrate_report_runtime(connection)
             await migrate_report_operations(connection)
+            await migrate_report_documents(connection)
         store = ReportStorage(async_sessionmaker(engine, expire_on_commit=False), directory)
         runtime = ReportRuntime(store, ReportRuntimeConfig(enabled=True, root=directory))
         await runtime.start()

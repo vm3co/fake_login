@@ -2,6 +2,7 @@ import axios from "axios";
 
 export const REPORT_API = "/api/report-presentations";
 export const REPORT_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+export const SOURCE_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 export const SESSION_PREFIX = "report-presentations:";
 export const ACTIVE_STATES = new Set(["queued", "running", "awaiting_confirmation"]);
 const IDENTIFIER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -75,7 +76,8 @@ export function reportMessage(error) {
     conversion_timeout: "轉換超時，請檢查文件後重新上傳。",
     source_integrity: "來源文件完整性檢查失敗，請重新上傳。",
     confirmation_changed: "重新解析結果已變更，請重新上傳並確認。",
-    download_invalid: "下載內容不是有效的 PPTX，未儲存檔案。"
+    download_invalid: "下載內容不是有效的 Office 文件，未儲存檔案。",
+    invalid_report_name: "工作名稱須為 1 至 200 個字，且不能包含換行或控制字元。"
   };
   if (error?.response?.status === 401) return "登入已過期，請重新登入。";
   return messages[code] || "暫時無法完成操作，請稍後重新整理工作狀態。";
@@ -89,10 +91,26 @@ export function reportStateLabel(job) {
   return ({ awaiting_confirmation: "等待確認缺漏", completed: "轉換完成", failed: "轉換失敗", cancelled: "已取消", expired: "已到期", missing: "成品已失效" })[job.status] || "狀態暫不可用";
 }
 
-export async function validatePresentationDownload(response) {
+export function reportJobLabel(job) {
+  return job?.display_name || job?.original_filename || "舊工作（未記錄文件名）";
+}
+
+export function validReportName(value) {
+  return value.trim().length > 0 && value.trim().length <= 200 &&
+    !Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+}
+
+export function reportDownloadName(job, source = false) {
+  const name = (job?.original_filename || "report.docx").replaceAll("\\", "/").split("/").at(-1)
+    .split("").map(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127 ? "_" : character).join("")
+    .replace(/[<>:"|?*]/g, "_");
+  return name.replace(/\.docx$/i, "") + (source ? ".docx" : ".pptx");
+}
+
+export async function validatePresentationDownload(response, source = false) {
   const type = response.headers?.["content-type"]?.split(";")[0].trim();
   const blob = response.data;
-  if (type !== REPORT_MIME || !(blob instanceof Blob) || blob.size < 4) throw Object.assign(new Error(), { code: "download_invalid" });
+  if (type !== (source ? SOURCE_MIME : REPORT_MIME) || !(blob instanceof Blob) || blob.size < 4) throw Object.assign(new Error(), { code: "download_invalid" });
   const signature = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
   if (!signature.every((value, index) => value === [80, 75, 3, 4][index])) throw Object.assign(new Error(), { code: "download_invalid" });
   return blob;
@@ -123,9 +141,12 @@ export function reportClient(client = axios) {
     async cancel(identifier, signal) {
       return (await client.post(path(identifier, "/cancel"), null, { signal })).data;
     },
-    async download(identifier, signal) {
+    async rename(identifier, name, signal) {
+      return (await client.patch(path(identifier), { display_name: name }, { signal })).data;
+    },
+    async download(identifier, signal, source = false) {
       try {
-        return await validatePresentationDownload(await client.get(path(identifier, "/download"), { responseType: "blob", signal }));
+        return await validatePresentationDownload(await client.get(path(identifier, source ? "/source" : "/download"), { responseType: "blob", signal }), source);
       } catch (error) {
         if (error.response?.data instanceof Blob && error.response.data.size < 65536) {
           try { error.response.data = JSON.parse(await error.response.data.text()); } catch { throw error; }

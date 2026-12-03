@@ -14,6 +14,7 @@ from backend.core.report_presentation_contract import (
     owner_from_authenticated_user,
 )
 from backend.core.report_presentation_generator import _validate_package
+from backend.core.report_runtime_contract import report_filename
 from backend.repository.report_storage_schema import (
     STORAGE_LOCK, report_download_leases as leases, report_files as files,
 )
@@ -79,7 +80,7 @@ class ReportStorage:
                 or disk.f_bavail * disk.f_frsize < additional):
             raise StorageError('storage_capacity')
 
-    async def create_upload(self, user, content, *, register=None, admit=None):
+    async def create_upload(self, user, content, *, register=None, admit=None, filename='report.docx'):
         owner = owner_from_authenticated_user(user)
         if not isinstance(content, bytes) or len(content) > self.limits.upload_bytes:
             raise StorageError('resource_limit')
@@ -100,6 +101,7 @@ class ReportStorage:
                 await file_io(handle.write, 'source.docx', content)
                 await session.execute(insert(files).values(
                     storage_id=identifier, owner_type=owner.user_type, owner_id=owner.acct_uuid,
+                    original_filename=report_filename(filename), display_name=report_filename(filename),
                     state='queued', source_size=len(content), source_sha256=hashlib.sha256(content).hexdigest(),
                     reserved_bytes=len(content), created_at=now, queued_at=now, updated_at=now))
                 if register is not None:
@@ -114,16 +116,23 @@ class ReportStorage:
             row = await self.row(session, identifier, user)
             now = await self.now(session)
             available = row['state'] == 'ready' and row['expires_at'] is not None and now < row['expires_at']
+            source_available = False
             if available:
                 try:
                     handle = self.files.lock(identifier, shared=True)
                     try:
                         available = await file_io(handle.digest, 'artifact.pptx') == (row['artifact_size'], row['artifact_sha256'])
+                        try:
+                            source_available = await file_io(handle.digest, 'source.docx') == (row['source_size'], row['source_sha256'])
+                        except (OSError, StorageError):
+                            source_available = False
                     finally:
                         handle.close()
                 except (OSError, StorageError):
                     available = False
+                    source_available = False
             return {'storage_id': identifier, 'state': row['state'], 'downloadable': available,
+                    'source_downloadable': source_available,
                     'expires_at': row['expires_at'], 'confirmation_expires_at': row['confirmation_expires_at']}
 
     async def claim(self, identifier):
@@ -262,12 +271,11 @@ class ReportStorage:
             if await file_io(worker.handle.digest, 'artifact.part') != (row['artifact_size'], row['artifact_sha256']):
                 raise StorageError('artifact_integrity')
             await file_io(worker.handle.publish)
-            await file_io(worker.handle.unlink, 'source.docx')
             await self.mark_ready(session, row, now)
 
     async def mark_ready(self, session, row, now):
         await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(
-            state='ready', reserved_bytes=row['artifact_size'], worker_token=None, worker_expires_at=None,
+            state='ready', reserved_bytes=row['artifact_size'] + row['source_size'], worker_token=None, worker_expires_at=None,
             published_at=now, expires_at=now + timedelta(seconds=self.limits.artifact_seconds), updated_at=now))
 
     async def release_worker(self, worker):
@@ -285,7 +293,7 @@ class ReportStorage:
         await self.cleanup()
 
     @asynccontextmanager
-    async def download(self, user, identifier):
+    async def download(self, user, identifier, *, source=False):
         owner_from_authenticated_user(user)
         handle = None
         stream = None
@@ -298,18 +306,23 @@ class ReportStorage:
                 now = await self.now(session)
                 if row['state'] != 'ready' or row['expires_at'] is None or now >= row['expires_at']:
                     raise StorageError('artifact_unavailable')
+                name = 'source.docx' if source else 'artifact.pptx'
+                size = row['source_size'] if source else row['artifact_size']
+                digest = row['source_sha256'] if source else row['artifact_sha256']
                 try:
                     handle = self.files.lock(identifier, shared=True)
-                    if await file_io(handle.digest, 'artifact.pptx') != (row['artifact_size'], row['artifact_sha256']):
+                    if await file_io(handle.digest, name) != (size, digest):
                         raise StorageError('artifact_unavailable')
-                    stream = handle.open('artifact.pptx')
+                    stream = handle.open(name)
                 except (OSError, StorageError):
                     raise StorageError('artifact_unavailable') from None
                 await session.execute(insert(leases).values(
                     lease_id=lease_id, storage_id=identifier, started_at=now, heartbeat_at=now,
                     expires_at=now + timedelta(seconds=self.limits.download_seconds)))
             registered = True
-            download = DownloadLease(self, lease_id, stream, handle, row['artifact_size'])
+            filename = report_filename(row['original_filename'])
+            download = DownloadLease(self, lease_id, stream, handle, size,
+                                     filename if source else filename[:-5] + '.pptx', source=source)
             yield download
         finally:
             if download is not None:
@@ -351,7 +364,6 @@ class ReportStorage:
                                 if valid:
                                     if name == 'artifact.part':
                                         await file_io(handle.publish)
-                                    await file_io(handle.unlink, 'source.docx')
                                     await file_io(handle.unlink, 'artifact.part')
                                     await self.mark_ready(session, row, now)
                                     result['recovered'] += 1
@@ -376,7 +388,6 @@ class ReportStorage:
                         if not valid:
                             state = 'missing'
                         elif row['expires_at'] > now:
-                            await file_io(handle.unlink, 'source.docx')
                             await file_io(handle.unlink, 'artifact.part')
                             continue
                         else:
@@ -453,14 +464,16 @@ class WorkerLease:
 class DownloadLease:
     content_type = OUTPUT_MIME
 
-    def __init__(self, store, lease_id, stream, handle, size):
+    def __init__(self, store, lease_id, stream, handle, size, filename='report.pptx', *, source=False):
         self.store, self.lease_id, self.stream, self.size = store, lease_id, stream, size
         self.handle = handle
         self.closed = False
         self.deadline = asyncio.get_running_loop().time() + store.limits.download_seconds
         self.timer = None
         self.refresh_timer()
-        self.content_disposition = 'attachment; filename="report.pptx"; filename*=UTF-8\'\'' + quote('report.pptx')
+        self.content_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' if source else OUTPUT_MIME
+        fallback = 'report.docx' if source else 'report.pptx'
+        self.content_disposition = 'attachment; filename="' + fallback + '"; filename*=UTF-8\'\'' + quote(filename, safe='')
 
     def refresh_timer(self):
         if self.timer is not None:

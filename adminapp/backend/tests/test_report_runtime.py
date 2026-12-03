@@ -14,7 +14,7 @@ from fastapi import HTTPException
 
 from backend.api.report_presentation_api import authenticated_report_owner
 from backend.core.report_presentation_contract import ParsedReport, MissingItem
-from backend.core.report_runtime_contract import ReportRuntimeConfig, bind_accepted_confirmation, report_database_url
+from backend.core.report_runtime_contract import ReportRuntimeConfig, bind_accepted_confirmation, report_database_url, report_filename, report_display_name
 from backend.services.report_bootstrap import start_report_runtime
 from backend.services.report_executor import ReportExecutor
 from backend.services.report_private_files import StorageError
@@ -22,6 +22,15 @@ from backend.services.report_storage import file_io
 
 
 class RuntimeContractTests(unittest.TestCase):
+    def test_document_names_are_safe_and_display_names_validated(self):
+        self.assertEqual(report_filename('C:\\uploads\\年度 報告.DOCX'), '年度 報告.docx')
+        self.assertEqual(report_filename('../../name\r\nInjected.docx'), 'nameInjected.docx')
+        self.assertEqual(report_filename('a:b?.docx'), 'a_b_.docx')
+        self.assertEqual(report_display_name('  自訂工作名稱  '), '自訂工作名稱')
+        for name in ('', '   ', 'x' * 201, 'a\nb', 'a\x00b'):
+            with self.assertRaisesRegex(ValueError, 'invalid_report_name'):
+                report_display_name(name)
+
     def test_linux_limits_memory_cpu_and_no_new_privileges_are_enforced(self):
         probe = '''
 import ctypes, json, resource

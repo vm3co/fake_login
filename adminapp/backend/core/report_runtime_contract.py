@@ -1,5 +1,7 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
+import re
+import unicodedata
 
 from sqlalchemy.engine import URL, make_url
 
@@ -45,6 +47,21 @@ def report_database_url(environment):
     if url.drivername != 'postgresql+asyncpg' or not url.database:
         raise ValueError('report_configuration_missing')
     return url
+
+
+def report_filename(value):
+    name = str(value or 'report.docx').replace('\\', '/').rsplit('/', 1)[-1]
+    name = ''.join(character for character in name if not unicodedata.category(character).startswith('C'))
+    name = re.sub(r'[<>:"|?*]', '_', name).strip(' .')
+    stem = re.sub(r'\.docx$', '', name, flags=re.IGNORECASE).strip(' .')[:180]
+    return (stem or 'report') + '.docx'
+
+
+def report_display_name(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 200 or any(
+            unicodedata.category(character).startswith('C') for character in value):
+        raise ValueError('invalid_report_name')
+    return value.strip()
 
 
 def bind_accepted_confirmation(report, saved):

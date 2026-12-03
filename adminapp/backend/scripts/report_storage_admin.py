@@ -7,7 +7,7 @@ import sys
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.core.report_runtime_contract import report_database_url
-from backend.repository.report_storage_schema import migrate_report_storage
+from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_storage
 from backend.repository.report_runtime_schema import migrate_report_runtime
 from backend.repository.report_operations_schema import migrate_report_operations
 from backend.services.report_storage import ReportStorage
@@ -22,14 +22,16 @@ async def run(arguments):
         raise ValueError('Database confirmation mismatch')
     engine = create_async_engine(url, echo=False)
     try:
-        if arguments.action in ('migrate', 'migrate-runtime', 'migrate-operations'):
+        if arguments.action in ('migrate', 'migrate-runtime', 'migrate-operations', 'migrate-documents'):
             async with engine.begin() as connection:
                 if arguments.action == 'migrate':
                     await migrate_report_storage(connection)
                 elif arguments.action == 'migrate-runtime':
                     await migrate_report_runtime(connection)
-                else:
+                elif arguments.action == 'migrate-operations':
                     await migrate_report_operations(connection)
+                else:
+                    await migrate_report_documents(connection)
             print('Report storage schema ready')
         else:
             store = ReportStorage(async_sessionmaker(engine, expire_on_commit=False),
@@ -54,7 +56,7 @@ async def run(arguments):
 
 def main():
     parser = argparse.ArgumentParser(description='Explicit report storage migration or reconciliation; no application startup')
-    parser.add_argument('action', choices=('migrate', 'migrate-runtime', 'migrate-operations', 'configure-runtime', 'reconcile', 'set-mode', 'status'))
+    parser.add_argument('action', choices=('migrate', 'migrate-runtime', 'migrate-operations', 'migrate-documents', 'configure-runtime', 'reconcile', 'set-mode', 'status'))
     parser.add_argument('--mode', choices=('active', 'drain', 'readonly'))
     parser.add_argument('--concurrency', type=int, choices=(1, 2), default=1)
     parser.add_argument('--apply', action='store_true')

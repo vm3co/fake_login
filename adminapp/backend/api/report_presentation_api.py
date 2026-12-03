@@ -54,6 +54,11 @@ class ConfirmationInput(BaseModel):
     accepted: bool
 
 
+class RenameInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    display_name: str = Field(min_length=1, max_length=200)
+
+
 def report_error(error):
     code = str(error)
     if code in ('storage_unavailable', 'invalid_storage_id'):
@@ -66,7 +71,7 @@ def report_error(error):
         return HTTPException(429, detail=code)
     if code in ('confirmation_expired', 'artifact_unavailable'):
         return HTTPException(410, detail=code)
-    if code in ('unsupported_document', 'missing_confirmation_required'):
+    if code in ('unsupported_document', 'missing_confirmation_required', 'invalid_report_name'):
         return HTTPException(422, detail=code)
     if code == 'report_not_accepting':
         return HTTPException(503, detail=code)
@@ -127,7 +132,7 @@ def get_router(authenticate=report_user):
                     raise HTTPException(422, detail='invalid_upload')
                 if len(content) > DEFAULT_LIMITS.upload_bytes:
                     raise HTTPException(413, detail='resource_limit')
-                job_id = await call(service.queue.submit(user, content))
+                job_id = await call(service.queue.submit(user, content, filename=file.filename))
         except HTTPException:
             raise
         except ValueError as error:
@@ -138,6 +143,10 @@ def get_router(authenticate=report_user):
     @router.get('/{job_id}')
     async def status(job_id: str, user=Depends(authenticate), service=Depends(runtime)):
         return await call(service.queue.status(user, job_id))
+
+    @router.patch('/{job_id}')
+    async def rename(job_id: str, body: RenameInput, user=Depends(authenticate), service=Depends(runtime)):
+        return await call(service.queue.rename(user, job_id, body.display_name))
 
     @router.post('/{job_id}/confirm')
     async def confirm(job_id: str, body: ConfirmationInput, user=Depends(authenticate), service=Depends(runtime)):
@@ -157,8 +166,15 @@ def get_router(authenticate=report_user):
 
     @router.get('/{job_id}/download')
     async def download(job_id: str, user=Depends(authenticate), service=Depends(runtime)):
+        return await stream_download(job_id, user, service)
+
+    @router.get('/{job_id}/source')
+    async def download_source(job_id: str, user=Depends(authenticate), service=Depends(runtime)):
+        return await stream_download(job_id, user, service, source=True)
+
+    async def stream_download(job_id, user, service, source=False):
         identifier = await call(service.queue.identifier(user, job_id))
-        context = service.store.download(user, identifier)
+        context = service.store.download(user, identifier, source=True) if source else service.store.download(user, identifier)
         lease = await call(context.__aenter__())
         closed = False
 

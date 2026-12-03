@@ -15,6 +15,7 @@ report_operations = Table(
 
 async def migrate_report_operations(connection):
     from backend.repository.report_runtime_schema import RUNTIME_VERSION
+    from backend.repository.report_storage_schema import DOCUMENT_VERSION
 
     await connection.execute(text('SELECT pg_advisory_xact_lock(61126007)'))
     version = await connection.scalar(text('SELECT version FROM report_storage_schema_versions WHERE version=:version'),
@@ -23,7 +24,7 @@ async def migrate_report_operations(connection):
         raise ValueError('report_runtime_schema_missing')
     settings = (await connection.execute(text('SELECT id, concurrency, schema_version FROM report_runtime_settings'))).mappings().all()
     if len(settings) > 1 or any(row['id'] != 1 or row['concurrency'] not in (1, 2)
-                              or row['schema_version'] not in (RUNTIME_VERSION, OPERATIONS_VERSION) for row in settings):
+                              or row['schema_version'] not in (RUNTIME_VERSION, OPERATIONS_VERSION, DOCUMENT_VERSION) for row in settings):
         raise ValueError('runtime_configuration_mismatch')
     await connection.run_sync(metadata.create_all)
     await connection.execute(text("INSERT INTO report_operations(id, mode) VALUES (1, 'active') ON CONFLICT DO NOTHING"))
