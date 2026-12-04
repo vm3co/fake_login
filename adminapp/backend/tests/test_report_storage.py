@@ -11,6 +11,29 @@ from backend.services.report_private_files import PrivateFiles, StorageError
 
 
 class ArtifactValidationTests(unittest.TestCase):
+    def test_pdf_validation_rejects_active_content_and_invalid_packages(self):
+        from io import BytesIO
+        from pypdf import PdfWriter
+        from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+        from backend.services.report_pdf import validate_pdf
+
+        for active in (False, True):
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            if active:
+                writer._root_object[NameObject('/OpenAction')] = DictionaryObject({
+                    NameObject('/S'): NameObject('/JavaScript'), NameObject('/JS'): TextStringObject('app.alert(1)')})
+            stream = BytesIO()
+            writer.write(stream)
+            if active:
+                with self.assertRaisesRegex(StorageError, 'invalid_pdf'):
+                    validate_pdf(stream.getvalue())
+            else:
+                self.assertEqual(validate_pdf(stream.getvalue()), 1)
+        for content in (b'%PDF-invalid\n%%EOF', b'<html>not PDF</html>'):
+            with self.assertRaisesRegex(StorageError, 'invalid_pdf'):
+                validate_pdf(content)
+
     def test_validation_does_not_build_python_pptx_object_graph(self):
         from backend.core.report_presentation_generator import generate_presentation
         from backend.services.report_storage import validate_artifact
@@ -53,6 +76,39 @@ class ArtifactValidationTests(unittest.TestCase):
                         archive.writestr(name, payload)
                 with self.assertRaises(PresentationGenerationError):
                     validate_artifact(stream.getvalue())
+
+
+class RendererExchangeTests(unittest.TestCase):
+    def test_partial_outputs_recovered_and_input_integrity_checked(self):
+        import hashlib
+        import json
+        from backend.scripts.report_render_worker import process_request
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / str(uuid4())
+            directory.mkdir(mode=0o700)
+            content = b'synthetic docx'
+            for name, payload in {
+                'request.json': json.dumps({'kind': 'docx', 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()}).encode(),
+                'input.docx': content, 'result.pdf.part': b'interrupted', 'result.json.part': b'interrupted',
+            }.items():
+                directory.joinpath(name).write_bytes(payload)
+                directory.joinpath(name).chmod(0o600)
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch('backend.scripts.report_render_worker.convert', return_value=b'%PDF-test\n%%EOF') as converter:
+                    process_request(descriptor, directory.name)
+                    converter.assert_called_once()
+                self.assertEqual(json.loads(directory.joinpath('result.json').read_bytes())['state'], 'ready')
+                self.assertFalse(directory.joinpath('result.pdf.part').exists())
+                self.assertFalse(directory.joinpath('result.json.part').exists())
+                directory.joinpath('result.json').unlink()
+                directory.joinpath('input.docx').write_bytes(b'tampered')
+                with patch('backend.scripts.report_render_worker.convert') as converter:
+                    process_request(descriptor, directory.name)
+                    converter.assert_not_called()
+                self.assertEqual(json.loads(directory.joinpath('result.json').read_bytes())['code'], 'pdf_source_integrity')
+            finally:
+                os.close(descriptor)
 
 
 class PrivateFileTests(unittest.TestCase):

@@ -22,7 +22,7 @@ from backend.api.report_presentation_api import get_router
 from backend.core.report_presentation_contract import DEFAULT_LIMITS
 from backend.core.report_presentation_generator import GeneratedPresentation, generate_presentation
 from backend.core.report_runtime_contract import ReportRuntimeConfig
-from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_storage
+from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_pdf, migrate_report_storage
 from backend.repository.report_runtime_schema import migrate_report_runtime
 from backend.repository.report_operations_schema import migrate_report_operations
 from backend.services.report_runtime import ReportRuntime
@@ -43,6 +43,7 @@ async def main():
         await migrate_report_runtime(connection)
         await migrate_report_operations(connection)
         await migrate_report_documents(connection)
+        await migrate_report_pdf(connection)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     base = generate_presentation(synthetic_report())
     stream = BytesIO()

@@ -95,7 +95,7 @@ try {
     await choose.focus();
     assert.ok(await choose.evaluate(element => element === document.activeElement));
     await page.getByRole("combobox", { name: "目前工作", exact: true }).click();
-    await page.getByRole("option", { name: "missing.docx", exact: true }).click();
+    await page.getByRole("option", { name: "missing", exact: true }).click();
     await download(page).waitFor();
     await page.screenshot({ path: path.join(output, "customer-mobile.png"), fullPage: true });
   });

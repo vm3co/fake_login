@@ -86,7 +86,13 @@ export function reportMessage(error) {
     confirmation_changed: "重新解析結果已變更，請重新上傳並確認。",
     download_invalid: "下載內容不是有效的 Office 文件，未儲存檔案。",
     invalid_report_name: "工作名稱須為 1 至 200 個字，且不能包含換行或控制字元。",
-    invalid_output_filename: "簡報檔名須為 1 至 180 個字，且不能包含路徑或特殊符號。"
+    invalid_output_filename: "簡報檔名須為 1 至 180 個字，且不能包含路徑或特殊符號。",
+    report_pdf_disabled: "PDF 轉換服務目前無法使用，原文件與簡報仍可下載。",
+    pdf_timeout: "PDF 轉換超時，可重試；原簡報不受影響。",
+    pdf_conversion_failed: "PDF 轉換失敗，可重試；原簡報不受影響。",
+    pdf_output_limit: "PDF 超過處理上限，原文件與簡報仍可下載。",
+    source_unavailable: "原文件已不存在，無法產生這份 PDF。",
+    invalid_pdf: "PDF 完整性檢查未通過，未提供預覽。"
   };
   if (error?.response?.status === 401) return "登入已過期，請重新登入。";
   return messages[code] || "暫時無法完成操作，請稍後重新整理工作狀態。";
@@ -101,7 +107,8 @@ export function reportStateLabel(job) {
 }
 
 export function reportJobLabel(job) {
-  return job?.display_name || job?.original_filename || "舊工作（未記錄文件名）";
+  if (job?.original_filename && (!job.display_name || job.display_name === job.original_filename)) return job.original_filename.replace(/\.docx$/i, "");
+  return job?.display_name || "舊工作（未記錄文件名）";
 }
 
 export function validReportName(value) {
@@ -122,6 +129,15 @@ export function validOutputName(value) {
 
 export function reportJobError(job) {
   return job?.error_code && job.status !== "cancelled" ? reportMessage({ code: job.error_code }) : null;
+}
+
+export function pdfDownloadName(job, kind) {
+  return reportDownloadName(job, kind === "source").replace(/\.(docx|pptx)$/i, kind === "source" ? "_doc.pdf" : "_ppt.pdf");
+}
+
+export function reportStillUpdating(job) {
+  return ACTIVE_STATES.has(job?.status) || (job?.status === "completed" && job.pdf_enabled &&
+    (!Object.keys(job.pdf_exports || {}).length || Object.values(job.pdf_exports).some(value => ["queued", "rendering"].includes(value.state))));
 }
 
 export async function validatePresentationDownload(response, source = false) {
@@ -163,6 +179,16 @@ export function reportClient(client = axios) {
     },
     async renameOutput(identifier, name, signal) {
       return (await client.patch(path(identifier, "/output-name"), { output_filename: name }, { signal })).data;
+    },
+    async pdf(identifier, kind, signal) {
+      if (!["source", "presentation"].includes(kind)) throw new Error("invalid_pdf_kind");
+      const response = await client.get(path(identifier, "/pdf/" + kind), { responseType: "blob", signal });
+      if (response.headers?.["content-type"]?.split(";")[0] !== "application/pdf" || !(response.data instanceof Blob) ||
+          await response.data.slice(0, 5).text() !== "%PDF-") throw Object.assign(new Error(), { code: "invalid_pdf" });
+      return response.data;
+    },
+    async retryPdf(identifier, kind, signal) {
+      return (await client.post(path(identifier, "/pdf/" + kind + "/retry"), null, { signal })).data;
     },
     async download(identifier, signal, source = false) {
       try {

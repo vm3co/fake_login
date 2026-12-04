@@ -28,7 +28,7 @@ from backend.repository import db_controller
 from backend.repository.models import Acct, User, CustomerAcct, SystemConfig, LoginLog
 from backend.repository.report_runtime_schema import migrate_report_runtime
 from backend.repository.report_operations_schema import migrate_report_operations
-from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_storage
+from backend.repository.report_storage_schema import migrate_report_documents, migrate_report_pdf, migrate_report_storage
 from backend.services.db_user import DBUser
 from backend.services.report_storage import ReportStorage
 from backend.services.report_runtime import ReportRuntime
@@ -47,6 +47,7 @@ async def lifespan(app):
         await migrate_report_runtime(connection)
         await migrate_report_operations(connection)
         await migrate_report_documents(connection)
+        await migrate_report_pdf(connection)
     async with sessions.begin() as session:
         existing = await session.scalar(select(User.id).limit(1))
         if existing is None:

@@ -56,13 +56,13 @@ try {
   assert.equal(uploads, 1);
   assert.equal(await zone.count(), 0);
   const selector = page.getByRole("combobox", { name: "目前工作", exact: true });
-  assert.equal(await selector.innerText(), name);
+  assert.equal(await selector.innerText(), name.replace(/\.docx$/i, ""));
   await page.getByRole("button", { name: "重新命名工作", exact: true }).click();
   const input = page.getByRole("textbox", { name: "工作名稱", exact: true });
-  assert.equal(await input.inputValue(), name);
+  assert.equal(await input.inputValue(), name.replace(/\.docx$/i, ""));
   await input.fill("未儲存的名稱");
   await page.getByRole("button", { name: "取消編輯工作名稱", exact: true }).click();
-  assert.equal(await selector.innerText(), name);
+  assert.equal(await selector.innerText(), name.replace(/\.docx$/i, ""));
   await page.getByRole("button", { name: "重新命名工作", exact: true }).click();
   const renamed = "第一季驗收工作";
   await input.fill(renamed);
@@ -94,8 +94,8 @@ try {
   await page.getByRole("button", { name: "新增轉換", exact: true }).click();
   await page.locator("input[type=file]").setInputFiles({ name: "第二份測試.docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", buffer: original });
   await page.getByRole("button", { name: "上傳並轉換", exact: true }).click();
-  await page.getByRole("heading", { name: "第二份測試.docx", exact: true }).waitFor();
-  await page.waitForFunction(() => document.querySelector('[role="combobox"]')?.textContent === "第二份測試.docx");
+  await page.getByRole("heading", { name: "第二份測試", exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[role="combobox"]')?.textContent === "第二份測試");
   await selector.click();
   await page.getByRole("option", { name: renamed, exact: true }).click();
   await pptx.waitFor();

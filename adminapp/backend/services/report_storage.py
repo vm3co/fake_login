@@ -101,7 +101,7 @@ class ReportStorage:
                 await file_io(handle.write, 'source.docx', content)
                 await session.execute(insert(files).values(
                     storage_id=identifier, owner_type=owner.user_type, owner_id=owner.acct_uuid,
-                    original_filename=report_filename(filename), display_name=report_filename(filename),
+                    original_filename=report_filename(filename), display_name=report_filename(filename)[:-5],
                     state='queued', source_size=len(content), source_sha256=hashlib.sha256(content).hexdigest(),
                     reserved_bytes=len(content), created_at=now, queued_at=now, updated_at=now))
                 if register is not None:
@@ -276,6 +276,7 @@ class ReportStorage:
     async def mark_ready(self, session, row, now):
         await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(
             state='ready', reserved_bytes=row['artifact_size'] + row['source_size'], worker_token=None, worker_expires_at=None,
+            pdf_exports={kind: {'state': 'queued'} for kind in ('source', 'presentation')} if getattr(self, 'pdf_enabled', False) else {},
             published_at=now, expires_at=now + timedelta(seconds=self.limits.artifact_seconds), updated_at=now))
 
     async def release_worker(self, worker):
@@ -293,7 +294,7 @@ class ReportStorage:
         await self.cleanup()
 
     @asynccontextmanager
-    async def download(self, user, identifier, *, source=False):
+    async def download(self, user, identifier, *, source=False, pdf=None):
         owner_from_authenticated_user(user)
         handle = None
         stream = None
@@ -309,6 +310,13 @@ class ReportStorage:
                 name = 'source.docx' if source else 'artifact.pptx'
                 size = row['source_size'] if source else row['artifact_size']
                 digest = row['source_sha256'] if source else row['artifact_sha256']
+                if pdf is not None:
+                    if pdf not in ('source', 'presentation'):
+                        raise StorageError('artifact_unavailable')
+                    export = (row['pdf_exports'] or {}).get(pdf, {})
+                    if export.get('state') != 'ready':
+                        raise StorageError('artifact_unavailable')
+                    name, size, digest = pdf + '.pdf', export['size'], export['sha256']
                 try:
                     handle = self.files.lock(identifier, shared=True)
                     if await file_io(handle.digest, name) != (size, digest):
@@ -321,8 +329,12 @@ class ReportStorage:
                     expires_at=now + timedelta(seconds=self.limits.download_seconds)))
             registered = True
             filename = report_filename(row['original_filename'])
+            filename = filename if source else row['output_filename'] or filename[:-5] + '.pptx'
+            if pdf is not None:
+                filename = (report_filename(row['original_filename'])[:-5] if pdf == 'source'
+                            else (row['output_filename'] or report_filename(row['original_filename'])[:-5] + '.pptx')[:-5]) + ('_doc.pdf' if pdf == 'source' else '_ppt.pdf')
             download = DownloadLease(self, lease_id, stream, handle, size,
-                                     filename if source else row['output_filename'] or filename[:-5] + '.pptx', source=source)
+                                     filename, source=source, pdf=pdf is not None)
             yield download
         finally:
             if download is not None:
@@ -389,21 +401,25 @@ class ReportStorage:
                             state = 'missing'
                         elif row['expires_at'] > now:
                             await file_io(handle.unlink, 'artifact.part')
+                            for name in ('source.pdf.part', 'presentation.pdf.part'):
+                                await file_io(handle.unlink, name)
                             continue
                         else:
                             state = 'expired'
                     if state in TERMINAL:
                         await file_io(handle.remove)
                         await session.execute(delete(leases).where(leases.c.storage_id == identifier))
+                        exports = {kind: {'state': 'expired'} for kind in (row['pdf_exports'] or {})}
                         await session.execute(update(files).where(files.c.storage_id == identifier).values(
-                            state=state, reserved_bytes=0, worker_token=None, worker_expires_at=None, updated_at=now))
+                            state=state, reserved_bytes=0, pdf_exports=exports, worker_token=None, worker_expires_at=None, updated_at=now))
                         result['cleaned'] += 1
                 except BlockingIOError:
                     result['busy'] += 1
                 except FileNotFoundError:
                     state = row['state'] if row['state'] in TERMINAL else 'missing'
                     await session.execute(update(files).where(files.c.storage_id == identifier).values(
-                        state=state, reserved_bytes=0, worker_token=None, worker_expires_at=None, updated_at=now))
+                        state=state, reserved_bytes=0, pdf_exports={kind: {'state': 'expired'} for kind in (row['pdf_exports'] or {})},
+                        worker_token=None, worker_expires_at=None, updated_at=now))
                 except (OSError, StorageError):
                     result['warnings'].append('storage_cleanup_failed')
                 finally:
@@ -464,15 +480,15 @@ class WorkerLease:
 class DownloadLease:
     content_type = OUTPUT_MIME
 
-    def __init__(self, store, lease_id, stream, handle, size, filename='report.pptx', *, source=False):
+    def __init__(self, store, lease_id, stream, handle, size, filename='report.pptx', *, source=False, pdf=False):
         self.store, self.lease_id, self.stream, self.size = store, lease_id, stream, size
         self.handle = handle
         self.closed = False
         self.deadline = asyncio.get_running_loop().time() + store.limits.download_seconds
         self.timer = None
         self.refresh_timer()
-        self.content_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' if source else OUTPUT_MIME
-        fallback = 'report.docx' if source else 'report.pptx'
+        self.content_type = 'application/pdf' if pdf else 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' if source else OUTPUT_MIME
+        fallback = 'report.pdf' if pdf else 'report.docx' if source else 'report.pptx'
         self.content_disposition = 'attachment; filename="' + fallback + '"; filename*=UTF-8\'\'' + quote(filename, safe='')
 
     def refresh_timer(self):

@@ -14,21 +14,27 @@ class ReportRuntimeConfig:
     concurrency: int = 1
     root: str = '/var/lib/report-presentations'
     auto_setup: bool = False
+    pdf_enabled: bool = False
+    pdf_exchange_root: str = '/var/lib/report-pdf-exchange'
 
     @classmethod
     def from_environment(cls, environment):
         enabled = environment.get('REPORT_PRESENTATION_ENABLED', 'false').lower()
         auto_setup = environment.get('REPORT_PRESENTATION_AUTO_SETUP', 'false').lower()
-        if enabled not in ('true', 'false') or auto_setup not in ('true', 'false'):
+        pdf_enabled = environment.get('REPORT_PDF_ENABLED', 'false').lower()
+        if enabled not in ('true', 'false') or auto_setup not in ('true', 'false') or pdf_enabled not in ('true', 'false'):
             raise ValueError('invalid_report_configuration')
         try:
             concurrency = int(environment.get('REPORT_PRESENTATION_CONCURRENCY', '1'))
         except (TypeError, ValueError):
             raise ValueError('invalid_report_configuration') from None
         root = environment.get('REPORT_STORAGE_ROOT', '/var/lib/report-presentations')
+        exchange = environment.get('REPORT_PDF_EXCHANGE_ROOT', '/var/lib/report-pdf-exchange')
         if not 1 <= concurrency <= 2 or not Path(root).is_absolute() or '..' in Path(root).parts:
             raise ValueError('invalid_report_configuration')
-        return cls(enabled == 'true', concurrency, root, auto_setup == 'true')
+        if not Path(exchange).is_absolute() or '..' in Path(exchange).parts or exchange == root:
+            raise ValueError('invalid_report_configuration')
+        return cls(enabled == 'true', concurrency, root, auto_setup == 'true', pdf_enabled == 'true', exchange)
 
 
 def report_database_url(environment):

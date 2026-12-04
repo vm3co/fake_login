@@ -190,4 +190,8 @@ docker-compose.override.yml
 test_log.txt
 
 test_llm_api.py
-tools/
+tools/*
+!tools/report_renderer/
+tools/report_renderer/*
+!tools/report_renderer/Dockerfile
+!tools/report_renderer/Dockerfile.dockerignore

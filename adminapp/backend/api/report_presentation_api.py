@@ -147,7 +147,9 @@ def get_router(authenticate=report_user):
 
     @router.get('/{job_id}')
     async def status(job_id: str, user=Depends(authenticate), service=Depends(runtime)):
-        return await call(service.queue.status(user, job_id))
+        result = await call(service.queue.status(user, job_id))
+        result['pdf_enabled'] = getattr(service, 'pdf', None) is not None
+        return result
 
     @router.patch('/{job_id}')
     async def rename(job_id: str, body: RenameInput, user=Depends(authenticate), service=Depends(runtime)):
@@ -181,9 +183,19 @@ def get_router(authenticate=report_user):
     async def download_source(job_id: str, user=Depends(authenticate), service=Depends(runtime)):
         return await stream_download(job_id, user, service, source=True)
 
-    async def stream_download(job_id, user, service, source=False):
+    @router.get('/{job_id}/pdf/{kind}')
+    async def download_pdf(job_id: str, kind: str, user=Depends(authenticate), service=Depends(runtime)):
+        return await stream_download(job_id, user, service, pdf=kind)
+
+    @router.post('/{job_id}/pdf/{kind}/retry')
+    async def retry_pdf(job_id: str, kind: str, user=Depends(authenticate), service=Depends(runtime)):
+        if getattr(service, 'pdf', None) is None:
+            raise HTTPException(503, detail='report_pdf_disabled')
+        return await call(service.queue.retry_pdf(user, job_id, kind))
+
+    async def stream_download(job_id, user, service, source=False, pdf=None):
         identifier = await call(service.queue.identifier(user, job_id))
-        context = service.store.download(user, identifier, source=True) if source else service.store.download(user, identifier)
+        context = service.store.download(user, identifier, pdf=pdf) if pdf is not None else service.store.download(user, identifier, source=True) if source else service.store.download(user, identifier)
         lease = await call(context.__aenter__())
         closed = False
 

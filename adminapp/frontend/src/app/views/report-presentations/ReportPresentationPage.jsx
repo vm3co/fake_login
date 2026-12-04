@@ -19,6 +19,7 @@ import { visuallyHidden } from "@mui/utils";
 import useAuth from "app/hooks/useAuth";
 import { ACTIVE_STATES, canUseReports, droppedReportFile, reportDownloadName, reportJobError, reportJobLabel, reportSessionKey, reportStateLabel, validateReportFile, validOutputName, validReportName } from "./reportPresentation";
 import useReportPresentation from "./useReportPresentation";
+import ReportPdfPreview from "./ReportPdfPreview";
 
 const labels = {
   customer_name: "客戶名稱", project_name: "專案名稱", doc_name: "文件名稱",
@@ -49,7 +50,8 @@ function dateLabel(value) {
 
 function JobNameField({ job, busy, onRename }) {
   const [editing, setEditing] = useState(false);
-  const [name, setName] = useState(job.display_name || job.original_filename || "");
+  const currentName = job.display_name || job.original_filename ? reportJobLabel(job) : "";
+  const [name, setName] = useState(currentName);
   const invalid = !validReportName(name);
   if (!editing) return (
     <Stack direction="row" alignItems="center" spacing={1} sx={{ minWidth: 0, mb: 2 }}>
@@ -61,7 +63,7 @@ function JobNameField({ job, busy, onRename }) {
     <Box component="form" onSubmit={async event => { event.preventDefault(); if (!invalid && !busy && await onRename(name.trim())) setEditing(false); }} sx={{ display: "flex", gap: 0.5, alignItems: "flex-start", mb: 2, minWidth: 0 }}>
       <TextField autoFocus label="工作名稱" size="small" fullWidth value={name} onChange={event => setName(event.target.value)} disabled={Boolean(busy)} inputProps={{ maxLength: 200 }} error={Boolean(name) && invalid} />
       <Tooltip title="儲存工作名稱"><span><IconButton type="submit" aria-label="儲存工作名稱" disabled={Boolean(busy) || invalid}><CheckIcon /></IconButton></span></Tooltip>
-      <Tooltip title="取消編輯"><span><IconButton aria-label="取消編輯工作名稱" disabled={Boolean(busy)} onClick={() => { setName(job.display_name || job.original_filename || ""); setEditing(false); }}><CloseIcon /></IconButton></span></Tooltip>
+      <Tooltip title="取消編輯"><span><IconButton aria-label="取消編輯工作名稱" disabled={Boolean(busy)} onClick={() => { setName(currentName); setEditing(false); }}><CloseIcon /></IconButton></span></Tooltip>
     </Box>
   );
 }
@@ -177,6 +179,7 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
                 <Box component="section" aria-label="原始文件" sx={{ minWidth: 0 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>原始文件</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere", mb: 2 }}>{job.original_filename || "未記錄原文件名"}</Typography><Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button></Box>
                 <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, borderLeft: { md: "1px solid" }, borderTop: { xs: "1px solid", md: 0 }, borderColor: "divider", pl: { md: 3 }, pt: { xs: 3, md: 0 } }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>簡報成果</Typography><OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} /><Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button></Box>
               </Box>}
+              {job.status === "completed" && <ReportPdfPreview key={job.job_id} job={job} expired={expired} busy={busy} onDownload={state.downloadPdf} onRetry={state.retryPdf} />}
             </>
           )}
         </Box>

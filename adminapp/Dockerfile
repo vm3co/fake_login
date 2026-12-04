@@ -41,6 +41,7 @@ RUN adduser --disabled-password --gecos "" --no-create-home appuser \
 # 由於 Playwright 需要寫入一些 browser metadata，我們確保 appuser 對 ~/.cache 也有權限
 RUN mkdir -p /home/appuser/.cache && chown -R appuser:appuser /home/appuser/.cache
 RUN install -d -m 0700 -o appuser -g appuser /var/lib/report-presentations
+RUN install -d -m 0700 -o appuser -g appuser /var/lib/report-pdf-exchange
 USER appuser
 
 # 7. 開放 port

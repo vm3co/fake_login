@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ACTIVE_STATES, readReportJobs, reportClient, reportDownloadName, reportMessage, saveReportJobs } from "./reportPresentation";
+import { ACTIVE_STATES, pdfDownloadName, readReportJobs, reportClient, reportDownloadName, reportMessage, reportStillUpdating, saveReportJobs } from "./reportPresentation";
 
 const api = reportClient();
 
@@ -62,7 +62,7 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
           setUncertain(false);
         }
         if (!ACTIVE_STATES.has(value.status)) setCancelRequested(false);
-        if (ACTIVE_STATES.has(value.status)) timer = setTimeout(poll, 2000);
+        if (reportStillUpdating(value)) timer = setTimeout(poll, 2000);
       } catch (failure) {
         if (controller.signal.aborted) return;
         if (failure.response?.status === 401) unauthorized.current();
@@ -188,6 +188,27 @@ export default function useReportPresentation(sessionKey, onUnauthorized) {
     });
   }
 
+  async function downloadPdf(kind) {
+    if (expired || job?.pdf_exports?.[kind]?.state !== "ready") return false;
+    return act("pdf-download", async signal => {
+      const blob = await api.pdf(selected, kind, signal);
+      if (!alive.current || signal.aborted) return;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = pdfDownloadName(job, kind);
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+  }
+
+  async function retryPdf(kind) {
+    if (expired || !job) return false;
+    return act("pdf-retry", signal => api.retryPdf(selected, kind, signal));
+  }
+
   return { ids, jobs, selected, job, busy, error: actionError || error, uncertain, expired, cancelRequested,
-    choose, upload, confirm, cancel, rename, renameOutput, download, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
+    choose, upload, confirm, cancel, rename, renameOutput, download, downloadPdf, retryPdf, refresh: () => { if (!operation.current) setRefresh(value => value + 1); } };
 }

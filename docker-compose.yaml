@@ -59,6 +59,7 @@ services:
       # 保留 AI 生成日誌
       - ./adminapp/ai_logs:/app/ai_logs
       - report_presentations_data:/var/lib/report-presentations
+      - report_pdf_exchange:/var/lib/report-pdf-exchange
     depends_on:
       postgres-db:
         condition: service_healthy
@@ -80,6 +81,26 @@ services:
       - REPORT_PRESENTATION_AUTO_SETUP=${REPORT_PRESENTATION_AUTO_SETUP:-true}
       - REPORT_PRESENTATION_CONCURRENCY=${REPORT_PRESENTATION_CONCURRENCY:-1}
       - REPORT_STORAGE_DATABASE_URL=${REPORT_STORAGE_DATABASE_URL:-}
+      - REPORT_PDF_ENABLED=${REPORT_PDF_ENABLED:-true}
+      - REPORT_PDF_EXCHANGE_ROOT=/var/lib/report-pdf-exchange
+
+  report-renderer:
+    build:
+      context: .
+      dockerfile: tools/report_renderer/Dockerfile
+    network_mode: none
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+    volumes:
+      - report_pdf_exchange:/var/lib/report-pdf-exchange
 
   # =========================================
   # 快取服務 (Redis)
@@ -122,3 +143,4 @@ volumes:
   redis_data:
   templates_data:
   report_presentations_data:
+  report_pdf_exchange:

@@ -29,12 +29,23 @@ class ReportRuntime:
         self.loop_task = None
         self.stop_event = asyncio.Event()
         self.wake_event = asyncio.Event()
+        self.pdf = None
 
     async def start(self):
+        self.store.pdf_enabled = False
         await self.queue.initialize()
         await self.store.cleanup()
         await self.queue.reconcile()
         self.loop_task = asyncio.create_task(self._loop())
+        if self.config.pdf_enabled:
+            try:
+                from backend.services.report_pdf import ReportPdfCoordinator
+                self.pdf = ReportPdfCoordinator(self.store, self.config.pdf_exchange_root)
+                await self.pdf.start()
+                self.store.pdf_enabled = True
+            except Exception:
+                self.pdf = None
+                logger.warning('Report PDF disabled: private exchange unavailable')
 
     def wake(self):
         self.wake_event.set()
@@ -44,6 +55,9 @@ class ReportRuntime:
         self.wake()
         if self.loop_task:
             await self.loop_task
+        if self.pdf is not None:
+            await self.pdf.stop()
+            self.pdf = None
         for task in tuple(self.tasks):
             task.cancel()
         await asyncio.gather(*tuple(self.tasks), return_exceptions=True)

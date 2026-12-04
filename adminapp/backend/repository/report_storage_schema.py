@@ -9,6 +9,7 @@ metadata = MetaData()
 MIGRATION_VERSION = '20261126_report_storage_v1'
 DOCUMENT_VERSION = '20261202_report_documents_v1'
 OUTPUT_NAME_VERSION = '20261203_report_output_names_v1'
+PDF_VERSION = '20261203_report_pdf_v1'
 STORAGE_LOCK = 61126007
 
 report_files = Table(
@@ -19,6 +20,7 @@ report_files = Table(
     Column('original_filename', Text),
     Column('display_name', Text),
     Column('output_filename', Text),
+    Column('pdf_exports', JSONB, nullable=False, server_default='{}'),
     Column('state', String(32), nullable=False),
     Column('source_size', BigInteger, nullable=False),
     Column('source_sha256', String(64), nullable=False),
@@ -81,7 +83,8 @@ async def migrate_report_documents(connection):
     await connection.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': STORAGE_LOCK})
     versions = set((await connection.execute(text('SELECT version FROM report_storage_schema_versions'))).scalars())
     previous = {MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION}
-    if versions not in (previous, previous | {DOCUMENT_VERSION}, previous | {DOCUMENT_VERSION, OUTPUT_NAME_VERSION}):
+    if versions not in (previous, previous | {DOCUMENT_VERSION}, previous | {DOCUMENT_VERSION, OUTPUT_NAME_VERSION},
+                        previous | {DOCUMENT_VERSION, OUTPUT_NAME_VERSION, PDF_VERSION}):
         raise ValueError('report_schema_requires_explicit_migration')
     settings = (await connection.execute(text('SELECT id, concurrency, schema_version FROM report_runtime_settings'))).mappings().all()
     if len(settings) != 1 or settings[0]['id'] != 1 or settings[0]['concurrency'] not in (1, 2) or settings[0]['schema_version'] not in (OPERATIONS_VERSION, DOCUMENT_VERSION):
@@ -98,3 +101,20 @@ async def migrate_report_documents(connection):
     await connection.execute(text('ALTER TABLE report_files ADD COLUMN IF NOT EXISTS output_filename TEXT'))
     await connection.execute(text('INSERT INTO report_storage_schema_versions(version) VALUES (:version) ON CONFLICT DO NOTHING'),
                              {'version': OUTPUT_NAME_VERSION})
+
+
+async def migrate_report_pdf(connection):
+    from backend.repository.report_runtime_schema import RUNTIME_VERSION
+    from backend.repository.report_operations_schema import OPERATIONS_VERSION
+
+    await connection.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': STORAGE_LOCK})
+    previous = {MIGRATION_VERSION, RUNTIME_VERSION, OPERATIONS_VERSION, DOCUMENT_VERSION, OUTPUT_NAME_VERSION}
+    versions = set((await connection.execute(text('SELECT version FROM report_storage_schema_versions'))).scalars())
+    if versions not in (previous, previous | {PDF_VERSION}):
+        raise ValueError('report_schema_requires_explicit_migration')
+    if PDF_VERSION not in versions and await connection.scalar(text(
+            "SELECT count(*) FROM report_files WHERE state IN ('processing','publishing')")):
+        raise ValueError('runtime_busy')
+    await connection.execute(text("ALTER TABLE report_files ADD COLUMN IF NOT EXISTS pdf_exports JSONB NOT NULL DEFAULT '{}'::jsonb"))
+    await connection.execute(text('INSERT INTO report_storage_schema_versions(version) VALUES (:version) ON CONFLICT DO NOTHING'),
+                             {'version': PDF_VERSION})

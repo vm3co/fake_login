@@ -23,7 +23,7 @@ from backend.core.report_presentation_generator import generate_presentation
 from backend.core.report_runtime_contract import ReportRuntimeConfig
 from backend.repository.report_runtime_schema import migrate_report_runtime, report_jobs, runtime_settings
 from backend.repository.report_operations_schema import migrate_report_operations
-from backend.repository.report_storage_schema import DOCUMENT_VERSION, OUTPUT_NAME_VERSION, migrate_report_documents, migrate_report_storage, report_files
+from backend.repository.report_storage_schema import DOCUMENT_VERSION, OUTPUT_NAME_VERSION, PDF_VERSION, migrate_report_documents, migrate_report_pdf, migrate_report_storage, report_files
 from backend.services.report_private_files import StorageError
 from backend.services.report_queue import ReportQueue
 from backend.services.report_runtime import ReportRuntime
@@ -55,6 +55,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await migrate_report_runtime(connection)
             await migrate_report_operations(connection)
             await migrate_report_documents(connection)
+            await migrate_report_pdf(connection)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / 'reports'
@@ -204,7 +205,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
     async def test_migrations_idempotent_and_upload_registration_rollback(self):
         async with self.engine.begin() as connection:
             await migrate_report_runtime(connection)
-            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 5)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 6)
         async def fail_registration(*arguments):
             raise RuntimeError('simulated database registration failure')
         with self.assertRaises(RuntimeError):
@@ -229,7 +230,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(app.state.report_runtime)
             async with self.engine.begin() as connection:
                 await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version LIKE :version'),
-                                         {'version': '%report_output_names_v1'})
+                                         {'version': '%report_pdf_v1'})
             self.assertIsNone(await start_report_runtime(app))
         self.assertIsNone(app.state.report_runtime)
 
@@ -274,6 +275,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await connection.execute(text("DELETE FROM report_storage_schema_versions WHERE version LIKE '%report_operations_v1'"))
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': OUTPUT_NAME_VERSION})
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': PDF_VERSION})
             await connection.execute(update(runtime_settings).values(schema_version=RUNTIME_VERSION))
         app = SimpleNamespace(state=SimpleNamespace())
         environment = {'REPORT_PRESENTATION_ENABLED': 'true', 'REPORT_PRESENTATION_AUTO_SETUP': 'true',
@@ -295,7 +297,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
                 patch('backend.services.report_bootstrap.create_async_engine', return_value=self.engine):
             self.assertIsNone(await start_report_runtime(app))
         async with self.engine.begin() as connection:
-            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 6)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 7)
             self.assertEqual(await connection.scalar(text('SELECT mode FROM report_operations')), 'active')
 
     async def test_global_drain_readonly_and_atomic_admission(self):
@@ -363,11 +365,12 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': OUTPUT_NAME_VERSION})
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': PDF_VERSION})
             await connection.execute(text('ALTER TABLE report_files DROP COLUMN original_filename, DROP COLUMN display_name'))
             await connection.execute(update(runtime_settings).values(schema_version=OPERATIONS_VERSION))
             await prepare_report_schema(connection, 1)
             await prepare_report_schema(connection, 1)
-            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 5)
+            self.assertEqual(await connection.scalar(text('SELECT count(*) FROM report_storage_schema_versions')), 6)
             self.assertEqual(await connection.scalar(text('SELECT mode FROM report_operations')), 'readonly')
             self.assertEqual(await connection.scalar(text('SELECT created_at FROM report_jobs WHERE job_id=:job'), {'job': job}), before['created_at'])
             self.assertIsNone(await connection.scalar(text('SELECT original_filename FROM report_files')))
@@ -378,6 +381,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': DOCUMENT_VERSION})
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': OUTPUT_NAME_VERSION})
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': PDF_VERSION})
             await connection.execute(update(runtime_settings).values(schema_version=OPERATIONS_VERSION))
             await connection.execute(update(report_files).values(state='processing'))
         with self.assertRaisesRegex(ValueError, 'runtime_busy'):
@@ -500,8 +504,11 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         async with await self.client(runtime) as client:
             headers = {'authorization': 'owner'}
             status = (await client.get(f'/api/report-presentations/{job}', headers=headers)).json()
-            self.assertEqual(status['display_name'], name)
+            self.assertEqual(status['display_name'], name[:-5])
             self.assertEqual(status['original_filename'], name)
+            async with self.store.transaction() as session:
+                await session.execute(update(report_files).values(display_name=name))
+            self.assertEqual((await self.queue.status(self.user, job))['display_name'], name[:-5])
             self.assertTrue(status['source_downloadable'])
             expires = status['expires_at']
             for token in ('other', 'admin'):
@@ -585,6 +592,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         await self.queue.set_mode('readonly')
         async with self.engine.begin() as connection:
             await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': OUTPUT_NAME_VERSION})
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': PDF_VERSION})
             await connection.execute(text('ALTER TABLE report_files DROP COLUMN output_filename'))
             await prepare_report_schema(connection, 1)
             await prepare_report_schema(connection, 1)
@@ -592,6 +600,206 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['original_filename'], 'old.docx')
         self.assertEqual(status['output_filename'], 'old.pptx')
         self.assertEqual(status['service_mode'], 'readonly')
+
+    async def test_pdf_automatic_pair_owner_download_expiry_and_failure_independence(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        from pypdf import PdfWriter
+        from io import BytesIO
+        import hashlib
+        import json
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original', filename='source.docx')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        coordinator = ReportPdfCoordinator(self.store, str(Path(self.temp.name) / 'exchange'))
+        identifier = await self.queue.identifier(self.user, job)
+        async def renderer_result(kind, success=True):
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            export = row['pdf_exports'][kind]
+            handle = coordinator.exchange.lock(export['token'])
+            try:
+                if success:
+                    writer = PdfWriter()
+                    writer.add_blank_page(width=600, height=400)
+                    output = BytesIO()
+                    writer.write(output)
+                    content = output.getvalue()
+                    handle.write('result.pdf', content)
+                    handle.write('result.json', json.dumps({'state': 'ready', 'size': len(content),
+                        'sha256': hashlib.sha256(content).hexdigest(), 'renderer': 'test'}).encode())
+                else:
+                    handle.write('result.json', b'{"state":"failed","code":"pdf_conversion_failed"}')
+            finally:
+                handle.close()
+        try:
+            await coordinator.tick()
+            identifier = await self.queue.identifier(self.user, job)
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+                self.assertEqual(row['pdf_exports']['source']['state'], 'rendering', row['pdf_exports'])
+                first = row['pdf_exports']['source']['token']
+            await coordinator.tick()
+            self.assertEqual(len(os.listdir(coordinator.exchange.fd)), 1)
+            await renderer_result('source')
+            await coordinator.tick()
+            await renderer_result('presentation', False)
+            await coordinator.tick()
+            status = await self.queue.status(self.user, job)
+            self.assertEqual(status['status'], 'completed')
+            self.assertEqual(status['pdf_exports']['source']['state'], 'ready')
+            self.assertEqual(status['pdf_exports']['presentation']['state'], 'failed')
+            self.assertNotIn('token', str(status['pdf_exports']))
+            self.assertFalse((Path(self.temp.name) / 'exchange' / first).exists())
+            runtime = ReportRuntime(self.store, ReportRuntimeConfig())
+            async with await self.client(runtime) as client:
+                route = f'/api/report-presentations/{job}/pdf/source'
+                self.assertEqual((await client.get(route, headers={'authorization': 'other'})).status_code, 404)
+                response = await client.get(route, headers={'authorization': 'owner'})
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.content.startswith(b'%PDF-'))
+                self.assertEqual(response.headers['content-type'], 'application/pdf')
+                self.assertIn('source_doc.pdf', response.headers['content-disposition'])
+                self.assertEqual((await client.get(f'/api/report-presentations/{job}/download', headers={'authorization': 'owner'})).status_code, 200)
+            await self.queue.retry_pdf(self.user, job, 'presentation')
+            await coordinator.tick()
+            await renderer_result('presentation')
+            await coordinator.tick()
+            status = await self.queue.status(self.user, job)
+            self.assertTrue(all(export['state'] == 'ready' for export in status['pdf_exports'].values()))
+            async with self.store.download(self.user, identifier, pdf='presentation') as lease:
+                self.assertIn('source_ppt.pdf', lease.content_disposition)
+            await self.queue.rename_output(self.user, job, 'custom-name')
+            async with self.store.download(self.user, identifier, pdf='presentation') as lease:
+                self.assertIn('custom-name_ppt.pdf', lease.content_disposition)
+            self.time += timedelta(hours=24)
+            with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
+                async with self.store.download(self.user, identifier, pdf='source'):
+                    pass
+            await self.store.cleanup()
+            self.assertFalse((self.root / identifier).exists())
+        finally:
+            coordinator.exchange.close()
+
+    async def test_pdf_timeout_restart_and_drain_preserve_artifacts_and_reservations(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        identifier = await self.queue.identifier(self.user, job)
+        root = str(Path(self.temp.name) / 'exchange')
+        coordinator = ReportPdfCoordinator(self.store, root)
+        await self.queue.set_mode('drain')
+        try:
+            await coordinator.tick()
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+                token = row['pdf_exports']['source']['token']
+                self.assertGreater(row['reserved_bytes'], len(b'original') + len(self.artifact.content))
+            with self.assertRaisesRegex(StorageError, 'runtime_busy'):
+                await self.queue.set_mode('readonly')
+            coordinator.exchange.close()
+            coordinator = ReportPdfCoordinator(self.store, root)
+            await coordinator.tick()
+            self.assertEqual(len(os.listdir(coordinator.exchange.fd)), 1)
+            handle = coordinator.exchange.lock(token)
+            self.time += timedelta(seconds=241)
+            await coordinator.tick()
+            self.assertTrue((Path(root) / token / 'cancel').exists())
+            handle.close()
+            await coordinator.tick()
+            status = await self.queue.status(self.user, job)
+            self.assertEqual(status['pdf_exports']['source']['code'], 'pdf_timeout')
+            self.assertTrue(status['downloadable'])
+            self.time += timedelta(seconds=241)
+            await coordinator.tick()
+            await self.queue.set_mode('readonly')
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+                self.assertEqual(row['reserved_bytes'], len(b'original') + len(self.artifact.content))
+            with self.assertRaisesRegex(StorageError, 'report_not_accepting'):
+                await self.queue.retry_pdf(self.user, job, 'source')
+        finally:
+            coordinator.exchange.close()
+
+    async def test_pdf_validation_does_not_hold_report_transaction_or_delete_live_download(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        from pypdf import PdfWriter
+        from io import BytesIO
+        import hashlib
+        import json
+        import threading
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        identifier = await self.queue.identifier(self.user, job)
+        coordinator = ReportPdfCoordinator(self.store, str(Path(self.temp.name) / 'exchange'))
+        entered = threading.Event()
+        release = threading.Event()
+        ticking = None
+        try:
+            await coordinator.tick()
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            handle = coordinator.exchange.lock(row['pdf_exports']['source']['token'])
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            stream = BytesIO()
+            writer.write(stream)
+            content = stream.getvalue()
+            handle.write('result.pdf', content)
+            handle.write('result.json', json.dumps({'state': 'ready', 'size': len(content),
+                'sha256': hashlib.sha256(content).hexdigest()}).encode())
+            handle.close()
+            def validate(payload):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('Validation test gate timed out')
+                return 1
+            with patch('backend.services.report_pdf.validate_pdf', validate):
+                ticking = asyncio.create_task(coordinator.tick())
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                await asyncio.wait_for(self.queue.status(self.user, job), 2)
+                async with self.store.download(self.user, identifier):
+                    release.set()
+                    await ticking
+                    self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['source']['state'], 'rendering')
+            await coordinator.tick()
+            self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['source']['state'], 'ready')
+        finally:
+            release.set()
+            if ticking is not None:
+                await asyncio.gather(ticking, return_exceptions=True)
+            coordinator.exchange.close()
+
+    async def test_pdf_schema_upgrade_preserves_existing_metadata_and_refuses_unknown(self):
+        from backend.services.report_bootstrap import prepare_report_schema
+        job = await self.queue.submit(self.user, b'original', filename='existing.docx')
+        await self.queue.cancel(self.user, job)
+        await self.queue.set_mode('drain')
+        await self.queue.set_mode('readonly')
+        async with self.engine.begin() as connection:
+            await connection.execute(text('DELETE FROM report_storage_schema_versions WHERE version=:version'), {'version': PDF_VERSION})
+            await connection.execute(text('ALTER TABLE report_files DROP COLUMN pdf_exports'))
+            await prepare_report_schema(connection, 1)
+            await prepare_report_schema(connection, 1)
+        status = await self.queue.status(self.user, job)
+        self.assertEqual(status['original_filename'], 'existing.docx')
+        self.assertEqual(status['service_mode'], 'readonly')
+        self.assertEqual(status['pdf_exports'], {})
+        async with self.engine.begin() as connection:
+            await connection.execute(text("INSERT INTO report_storage_schema_versions(version) VALUES ('future_pdf_schema')"))
+        with self.assertRaisesRegex(ValueError, 'report_schema_requires_explicit_migration'):
+            async with self.engine.begin() as connection:
+                await migrate_report_pdf(connection)
 
     async def test_real_child_missing_confirmation_and_resume(self):
         document = synthetic_document()

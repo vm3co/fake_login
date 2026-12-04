@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canUseReports, reportSessionKey, clearReportSession, readReportJobs, saveReportJobs,
-  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName, droppedReportFile, reportJobError, validOutputName
+  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName, droppedReportFile, reportJobError, validOutputName, pdfDownloadName, reportStillUpdating
 } from "../src/app/views/report-presentations/reportPresentation.js";
 
 const identifier = "12345678-1234-1234-1234-123456789012";
@@ -70,6 +70,9 @@ test("queue label never invents an ETA or percentage", () => {
 test("job names and both downloads use original filename rather than renamed label", async () => {
   const job = { original_filename: "年度 測試報告.docx", display_name: "自訂工作名稱" };
   assert.equal(reportJobLabel(job), "自訂工作名稱");
+  assert.equal(reportJobLabel({ original_filename: "年度 報告.DOCX" }), "年度 報告");
+  assert.equal(reportJobLabel({ original_filename: "123.docx", display_name: "123.docx" }), "123");
+  assert.equal(reportJobLabel({ original_filename: "123.docx", display_name: "自訂.docx" }), "自訂.docx");
   assert.equal(reportDownloadName(job), "年度 測試報告.pptx");
   assert.equal(reportDownloadName(job, true), "年度 測試報告.docx");
   assert.equal(reportDownloadName({ original_filename: "UPPER.DOCX" }), "UPPER.pptx");
@@ -105,4 +108,17 @@ test("cancelled jobs have no conversion error and output names are independent",
   const client = reportClient({ patch: async (...args) => { calls.push(args); return { data: {} }; } });
   await client.renameOutput(identifier, "簡報", "signal");
   assert.deepEqual(calls[0].slice(0, 2), [`/api/report-presentations/${identifier}/output-name`, { output_filename: "簡報" }]);
+});
+
+test("automatic PDF polling and names preserve independent original/presentation exports", async () => {
+  const job = { status: "completed", pdf_enabled: true, original_filename: "原文件.docx", output_filename: "自訂簡報.pptx",
+    pdf_exports: { source: { state: "ready" }, presentation: { state: "rendering" } } };
+  assert.equal(pdfDownloadName(job, "source"), "原文件_doc.pdf");
+  assert.equal(pdfDownloadName(job, "presentation"), "自訂簡報_ppt.pdf");
+  assert.ok(reportStillUpdating(job));
+  assert.ok(!reportStillUpdating({ ...job, pdf_enabled: false }));
+  assert.ok(!reportStillUpdating({ ...job, pdf_exports: { source: { state: "ready" }, presentation: { state: "failed" } } }));
+  const client = reportClient({ get: async () => ({ headers: { "content-type": "application/pdf" }, data: new Blob(["%PDF-probe"]) }) });
+  assert.equal(await (await client.pdf(identifier, "source")).text(), "%PDF-probe");
+  await assert.rejects(client.pdf(identifier, "wrong"));
 });

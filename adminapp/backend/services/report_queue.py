@@ -53,6 +53,9 @@ class ReportQueue:
                     | ((files.c.state == 'queued') & (files.c.queued_at > now - timedelta(seconds=self.store.limits.confirmation_seconds)))))
                 if active:
                     raise StorageError('runtime_busy')
+                exports = (await session.execute(select(files.c.pdf_exports).where(files.c.state == 'ready', files.c.expires_at > now))).scalars().all()
+                if any(value.get('state') in ('queued', 'rendering') for export in exports for value in (export or {}).values()):
+                    raise StorageError('runtime_busy')
             await session.execute(update(report_operations).where(report_operations.c.id == 1).values(
                 mode=mode, updated_at=await self.store.now(session)))
         return mode
@@ -96,7 +99,7 @@ class ReportQueue:
     async def owned(self, session, user, job_id):
         owner = owner_from_authenticated_user(user)
         storage_id(job_id)
-        row = (await session.execute(select(jobs, files.c.original_filename, files.c.display_name, files.c.output_filename, files.c.source_sha256, files.c.parse_revision,
+        row = (await session.execute(select(jobs, files.c.original_filename, files.c.display_name, files.c.output_filename, files.c.pdf_exports, files.c.source_sha256, files.c.parse_revision,
                     files.c.missing_items, files.c.confirmation_accepted_at, files.c.contract_version,
                     files.c.template_version)
                     .join(files, files.c.storage_id == jobs.c.storage_id)
@@ -118,8 +121,12 @@ class ReportQueue:
                     jobs.c.queue_sequence <= row['queue_sequence']))
             result = {'job_id': job_id, 'status': row['state'], 'stage': row['stage'],
                       'original_filename': row['original_filename'],
-                      'display_name': row['display_name'] or row['original_filename'],
+                      'display_name': (report_filename(row['original_filename'])[:-5]
+                                       if row['original_filename'] and row['display_name'] in (None, row['original_filename'])
+                                       else row['display_name']),
                       'output_filename': row['output_filename'] or report_filename(row['original_filename'])[:-5] + '.pptx',
+                      'pdf_exports': {kind: {key: value for key, value in export.items() if key in ('state', 'code', 'pages')}
+                                      for kind, export in (row['pdf_exports'] or {}).items()},
                       'service_mode': await self.mode(session),
                       'error_code': None if row['state'] == 'cancelled' else row['error_code'], 'queue_position': position,
                       'ahead_count': position - 1 if position else None,
@@ -145,6 +152,23 @@ class ReportQueue:
             row = await self.owned(session, user, job_id)
             await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(output_filename=filename))
         return {'job_id': job_id, 'output_filename': filename}
+
+    async def retry_pdf(self, user, job_id, kind):
+        if kind not in ('source', 'presentation'):
+            raise StorageError('artifact_unavailable')
+        async with self.store.transaction() as session:
+            await self.admit(session)
+            job = await self.owned(session, user, job_id)
+            row = await self.store.row(session, job['storage_id'], user)
+            now = await self.store.now(session)
+            if row['state'] != 'ready' or row['expires_at'] <= now:
+                raise StorageError('artifact_unavailable')
+            exports = dict(row['pdf_exports'] or {})
+            if exports.get(kind, {}).get('state') != 'failed':
+                raise StorageError('pdf_not_retryable')
+            exports[kind] = {'state': 'queued'}
+            await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(pdf_exports=exports))
+        return {'state': 'queued'}
 
     async def identifier(self, user, job_id):
         async with self.store.transaction() as session:

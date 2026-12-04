@@ -6,7 +6,8 @@ import stat
 from uuid import UUID
 
 
-FILES = frozenset({'source.docx', 'artifact.part', 'artifact.pptx'})
+FILES = frozenset({'source.docx', 'artifact.part', 'artifact.pptx', 'source.pdf', 'presentation.pdf',
+                   'source.pdf.part', 'presentation.pdf.part'})
 
 
 class StorageError(ValueError):
@@ -23,7 +24,8 @@ def storage_id(value):
 
 
 class PrivateFiles:
-    def __init__(self, root):
+    def __init__(self, root, names=FILES):
+        self.names = names
         path = Path(root)
         if not path.is_absolute() or '..' in path.parts:
             raise StorageError('unsafe_storage_root')
@@ -80,7 +82,7 @@ class PrivateFiles:
             directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
             try:
                 for filename in os.listdir(directory):
-                    if filename not in FILES | {'.lease.lock'}:
+                    if filename not in self.names | {'.lease.lock'}:
                         raise StorageError('unsafe_storage_path')
                     info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -110,7 +112,7 @@ class FileLease:
 
     def open(self, name):
         self.require_open()
-        if name not in FILES:
+        if name not in self.store.names:
             raise StorageError('unsafe_storage_path')
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.directory)
         info = os.fstat(descriptor)
@@ -122,7 +124,7 @@ class FileLease:
 
     def write(self, name, content):
         self.require_open()
-        if name not in FILES:
+        if name not in self.store.names:
             raise StorageError('unsafe_storage_path')
         descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.directory)
         with os.fdopen(descriptor, 'wb') as stream:
@@ -131,14 +133,16 @@ class FileLease:
             os.fsync(stream.fileno())
         os.fsync(self.directory)
 
-    def publish(self):
+    def publish(self, source='artifact.part', target='artifact.pptx'):
         self.require_open()
-        os.rename('artifact.part', 'artifact.pptx', src_dir_fd=self.directory, dst_dir_fd=self.directory)
+        if source not in self.store.names or target not in self.store.names:
+            raise StorageError('unsafe_storage_path')
+        os.rename(source, target, src_dir_fd=self.directory, dst_dir_fd=self.directory)
         os.fsync(self.directory)
 
     def unlink(self, name):
         self.require_open()
-        if name not in FILES:
+        if name not in self.store.names:
             raise StorageError('unsafe_storage_path')
         try:
             info = os.stat(name, dir_fd=self.directory, follow_symlinks=False)
@@ -160,9 +164,9 @@ class FileLease:
 
     def remove(self):
         self.require_open()
-        if set(os.listdir(self.directory)) - (FILES | {'.lease.lock'}):
+        if set(os.listdir(self.directory)) - (self.store.names | {'.lease.lock'}):
             raise StorageError('unsafe_storage_path')
-        for name in FILES:
+        for name in self.store.names:
             self.unlink(name)
         os.unlink('.lease.lock', dir_fd=self.directory)
         os.rmdir(self.identifier, dir_fd=self.store.fd)
