@@ -112,10 +112,11 @@ class ReportPdfCoordinator:
                         changed = True
                         continue
                     try:
-                        if obsolete or timed_out:
+                        result_available = 'result.json' in os.listdir(handle.directory)
+                        if obsolete or (timed_out and not result_available):
                             exports[kind] = {'state': 'failed', 'code': 'pdf_timeout' if timed_out else 'pdf_cancelled'}
                             changed = True
-                        elif 'result.json' not in os.listdir(handle.directory):
+                        elif not result_available:
                             active = True
                             continue
                         else:
@@ -150,6 +151,8 @@ class ReportPdfCoordinator:
                         continue
                     try:
                         exports[kind] = await self.dispatch(session, row, kind, now)
+                    except BlockingIOError:
+                        return
                     except (OSError, StorageError) as error:
                         code = str(error)
                         exports[kind] = {'state': 'failed', 'code': code if code in PDF_ERRORS else 'pdf_conversion_failed'}

@@ -75,7 +75,7 @@ Nginx須把.mjs以application/javascript提供，否則PDF.js的module worker會
 
 Compose會一併建置／啟動`report-renderer`：`network_mode: none`、UID1000、唯讀根目錄、無應用秘密或Docker socket，只掛獨立交換卷，不掛完整原檔卷。文件不送第三方，外部圖片不連網補抓；PDF.js、worker、字型及CMap全由本站供應。容器與應用的其他既有外部API不屬於這個無網路沙箱，不應把它誤認為整個系統都不能連外。
 
-預設`REPORT_PDF_ENABLED=true`，全域一次轉一份PDF，每份最多50MiB／500頁；renderer容器1GiB記憶體、CPU120秒／wall180秒，API等候結果240秒。沿用全域2GiB／每人200MiB配額並預留交換與發布空間，另要求交換卷檔案系統至少600MiB可用；磁碟餘裕不足會拒絕PDF而保留原下載。兩份PDF與原工作同時到期，預覽／重試／改名不延長24小時期限。`REPORT_PDF_ENABLED=false`可停用新PDF處理，已生成且未到期PDF仍可經本人API下載。
+預設`REPORT_PDF_ENABLED=true`，全域一次轉一份PDF，每份最多50MiB／500頁；renderer容器1GiB記憶體、CPU120秒／wall180秒，API等候轉檔結果240秒。派送遇到PPTX worker暫時持鎖會保留排隊；結果已完成但本人下載持鎖時，保留同一份PDF等待發布，不再套用無結果逾時，仍受原工作24小時期限約束。沿用全域2GiB／每人200MiB配額並預留交換與發布空間，另要求交換卷檔案系統至少600MiB可用；磁碟餘裕不足會拒絕PDF而保留原下載。兩份PDF與原工作同時到期，預覽／重試／改名不延長24小時期限。`REPORT_PDF_ENABLED=false`可停用新PDF處理，已生成且未到期PDF仍可經本人API下載。
 
 建置時可能需要網路下載軟體套件，但不攜帶客戶文件；執行期renderer沒有網路。詳細操作、安全驗收及限制見 [DPT-013](大型修改計畫/Word報告轉公版簡報/26_DPT-013_內網自動PDF與文件預覽.md)。
 

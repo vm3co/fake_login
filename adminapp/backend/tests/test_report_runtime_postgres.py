@@ -683,6 +683,56 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         finally:
             coordinator.exchange.close()
 
+    async def test_pdf_dispatch_waits_for_pptx_worker_lock(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        from pypdf import PdfWriter
+        from io import BytesIO
+        import hashlib
+        import json
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original')
+        identifier = await self.queue.identifier(self.user, job)
+        _, worker, _ = await self.queue.claim_next()
+        coordinator = ReportPdfCoordinator(self.store, str(Path(self.temp.name) / 'exchange'))
+        base_size = len(b'original') + len(self.artifact.content)
+        try:
+            async with worker:
+                await worker.publish(self.artifact)
+                await coordinator.tick()
+                async with self.store.transaction() as session:
+                    row = await self.store.row(session, identifier)
+                self.assertEqual(row['pdf_exports'], {kind: {'state': 'queued'} for kind in ('source', 'presentation')})
+                self.assertEqual(row['reserved_bytes'], base_size)
+                self.assertEqual(os.listdir(coordinator.exchange.fd), [])
+            await self.queue.reconcile()
+            writer = PdfWriter()
+            writer.add_blank_page(width=600, height=400)
+            stream = BytesIO()
+            writer.write(stream)
+            content = stream.getvalue()
+            await coordinator.tick()
+            for kind in ('source', 'presentation'):
+                async with self.store.transaction() as session:
+                    row = await self.store.row(session, identifier)
+                self.assertEqual(row['pdf_exports'][kind]['state'], 'rendering')
+                handle = coordinator.exchange.lock(row['pdf_exports'][kind]['token'])
+                try:
+                    handle.write('result.pdf', content)
+                    handle.write('result.json', json.dumps({'state': 'ready', 'size': len(content),
+                        'sha256': hashlib.sha256(content).hexdigest()}).encode())
+                finally:
+                    handle.close()
+                await coordinator.tick()
+            status = await self.queue.status(self.user, job)
+            self.assertEqual(status['status'], 'completed')
+            self.assertTrue(all(export['state'] == 'ready' for export in status['pdf_exports'].values()))
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            self.assertEqual(row['reserved_bytes'], base_size + len(content) * 2)
+            self.assertEqual(os.listdir(coordinator.exchange.fd), [])
+        finally:
+            coordinator.exchange.close()
+
     async def test_pdf_timeout_restart_and_drain_preserve_artifacts_and_reservations(self):
         from backend.services.report_pdf import ReportPdfCoordinator
         self.store.pdf_enabled = True
@@ -778,6 +828,121 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             if ticking is not None:
                 await asyncio.gather(ticking, return_exceptions=True)
+            coordinator.exchange.close()
+
+    async def test_pdf_ready_results_survive_deadline_and_restart_while_downloading(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        from pypdf import PdfWriter
+        from io import BytesIO
+        import hashlib
+        import json
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        identifier = await self.queue.identifier(self.user, job)
+        expires_at = (await self.queue.status(self.user, job))['expires_at']
+        root = str(Path(self.temp.name) / 'exchange')
+        coordinator = ReportPdfCoordinator(self.store, root)
+        writer = PdfWriter()
+        writer.add_blank_page(width=600, height=400)
+        stream = BytesIO()
+        writer.write(stream)
+        content = stream.getvalue()
+        digest = hashlib.sha256(content).hexdigest()
+        base_size = len(b'original') + len(self.artifact.content)
+        try:
+            await coordinator.tick()
+            for index, kind in enumerate(('source', 'presentation')):
+                with self.subTest(kind=kind):
+                    async with self.store.transaction() as session:
+                        row = await self.store.row(session, identifier)
+                    export = row['pdf_exports'][kind]
+                    handle = coordinator.exchange.lock(export['token'])
+                    try:
+                        handle.write('result.pdf', content)
+                        handle.write('result.json', json.dumps({'state': 'ready', 'size': len(content),
+                            'sha256': digest}).encode())
+                    finally:
+                        handle.close()
+                    async with self.store.download(self.user, identifier, source=kind == 'source') as lease:
+                        for _ in range(5):
+                            self.time += timedelta(seconds=50)
+                            self.assertTrue(await lease.read(1))
+                            await coordinator.tick()
+                        self.assertGreater(self.time.timestamp(), export['deadline'])
+                        async with self.store.transaction() as session:
+                            row = await self.store.row(session, identifier)
+                        self.assertEqual(row['pdf_exports'][kind], export)
+                        self.assertEqual(row['reserved_bytes'], base_size + len(content) * index + export['reservation'])
+                        self.assertTrue((Path(root) / export['token'] / 'result.pdf').exists())
+                        coordinator.exchange.close()
+                        coordinator = ReportPdfCoordinator(self.store, root)
+                        await coordinator.tick()
+                        async with self.store.transaction() as session:
+                            row = await self.store.row(session, identifier)
+                        self.assertEqual(row['pdf_exports'][kind], export)
+                    await coordinator.tick()
+                    async with self.store.download(self.user, identifier, pdf=kind) as lease:
+                        self.assertEqual(await lease.read(), content)
+                    self.assertFalse((Path(root) / export['token']).exists())
+            status = await self.queue.status(self.user, job)
+            self.assertEqual(status['status'], 'completed')
+            self.assertEqual(status['expires_at'], expires_at)
+            self.assertTrue(all(export['state'] == 'ready' for export in status['pdf_exports'].values()))
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            self.assertEqual(row['reserved_bytes'], base_size + len(content) * 2)
+            self.assertEqual(os.listdir(coordinator.exchange.fd), [])
+        finally:
+            coordinator.exchange.close()
+
+    async def test_pdf_completed_exchange_is_discarded_when_artifact_expires(self):
+        from backend.services.report_pdf import ReportPdfCoordinator
+        from pypdf import PdfWriter
+        from io import BytesIO
+        import hashlib
+        import json
+        self.store.pdf_enabled = True
+        job = await self.queue.submit(self.user, b'original')
+        _, worker, _ = await self.queue.claim_next()
+        async with worker:
+            await worker.publish(self.artifact)
+        await self.queue.reconcile()
+        identifier = await self.queue.identifier(self.user, job)
+        coordinator = ReportPdfCoordinator(self.store, str(Path(self.temp.name) / 'exchange'))
+        try:
+            await coordinator.tick()
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            handle = coordinator.exchange.lock(row['pdf_exports']['source']['token'])
+            try:
+                writer = PdfWriter()
+                writer.add_blank_page(width=600, height=400)
+                stream = BytesIO()
+                writer.write(stream)
+                content = stream.getvalue()
+                handle.write('result.pdf', content)
+                handle.write('result.json', json.dumps({'state': 'ready', 'size': len(content),
+                    'sha256': hashlib.sha256(content).hexdigest()}).encode())
+            finally:
+                handle.close()
+            self.time += timedelta(hours=24)
+            await coordinator.tick()
+            self.assertEqual(os.listdir(coordinator.exchange.fd), [])
+            self.assertFalse((self.root / identifier / 'source.pdf').exists())
+            async with self.store.transaction() as session:
+                row = await self.store.row(session, identifier)
+            self.assertEqual(row['reserved_bytes'], len(b'original') + len(self.artifact.content))
+            self.assertEqual(row['pdf_exports']['source']['state'], 'failed')
+            with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
+                async with self.store.download(self.user, identifier):
+                    pass
+            await self.store.cleanup()
+            self.assertFalse((self.root / identifier).exists())
+        finally:
             coordinator.exchange.close()
 
     async def test_pdf_schema_upgrade_preserves_existing_metadata_and_refuses_unknown(self):

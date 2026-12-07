@@ -3,7 +3,7 @@
 | 項目 | 內容 |
 | --- | --- |
 | 核准 | 使用者2026-12-03明確要求「都提供、不須節省資源，直接轉換」，已核准實作 |
-| 狀態 | 實作及隔離驗收完成；本票未commit／push，尚未代為啟用目前業務環境 |
+| 狀態 | 原功能及命名／預覽補修已提交d93cebc；第8節鎖定補修已驗證、尚未提交，未push／代為部署 |
 | 基準 | DPT-012已提交6f8fe7b；不修改DOCX原文契約、PPTX範本、任務同步或其他未提交功能 |
 | 交付 | 原DOCX／生成PPTX自動轉PDF、本人預覽與雙PDF下載、無網路renderer及故障清理 |
 
@@ -112,3 +112,14 @@ python -m backend.scripts.report_storage_admin migrate-pdf --confirm-database <d
 - 新匯出來源629檔；Nginx及全部覆蓋檔案與工作區一致、manifest SHA吻合，無.env／憑證／測試成品，無關API／routes仍取HEAD。初次驗收列出的映像digest及manifest不代表包含此次補修，部署須用目前來源重建。
 
 安全證據：/tmp/dpt-preview-fix-runtime-tests.log、/tmp/dpt-preview-fix-final-build.log、/tmp/dpt-preview-fix-browser。以上均為隔離測試，不代表使用者文件已人工接受或現有業務服務已套用修正；本票仍未commit／push。
+
+## 8. 審查第1、2項：PDF鎖定與發布等待補修
+
+依使用者2026-12-04指示，先將原DPT-013與第7節補修提交為d93cebc，共43個相關檔案，不含既有任務API／資料模型／路由等無關修改，未push。第1至7節的未提交敘述屬當時紀錄，以本節與狀態列為目前交接狀態；下列新補修尚未提交。
+
+1. PPTX發布完成後，worker可能仍持有原檔獨占鎖。PDF派送遇BlockingIOError時，改為保留queued並結束本輪，等待worker解鎖；不改為永久失敗、不新增交換請求或預留配額。
+2. API的240秒deadline只用於尚無renderer結果。已完成的result.json／PDF若因本人下載持鎖而等候發布，保留原token與結果，解鎖後直接發布，不重轉、不重設期限；coordinator重啟也能接續。原工作到期仍優先拒絕發布並清理，不延長24小時期限。
+
+新增三項專用PostgreSQL回歸：worker持鎖時雙PDF維持queued，解鎖後自動完成；原DOCX與PPTX持續有效下載跨過240秒並重建coordinator，原結果仍可發布、內容及配額／到期時間正確；結果已完成但工作到期時清除交換檔案與預留、拒絕下載並清理原件。前兩項均先在舊控制流重現失敗，再於修正後通過。跨deadline使用測試時鐘每次推進50秒並讀取一個位元組維持合法心跳，不宣稱實等240秒或重新驗證30分鐘串流。
+
+完整runtime／storage共47項測試全數通過，82.148秒、0 skipped；定向IDE診斷與git diff --check通過。日誌為/tmp/dpt-pdf-lock-regression.log。本次沒有前端、DB結構或renderer協定變更，也沒有處理審查第3項範本標記碰撞、第4項高DPI畫布限制。使用隔離網路／專用暫存PG，不連現有業務DB、不部署／重啟現有服務。
