@@ -144,9 +144,9 @@ class ReportPdfCoordinator:
             for row in rows:
                 exports = dict(row['pdf_exports'] or {})
                 if not exports and mode == 'active':
-                    exports = {kind: {'state': 'queued'} for kind in ('source', 'presentation')}
+                    exports = {kind: {'state': 'queued'} for kind in ('presentation', 'source')}
                     await session.execute(update(files).where(files.c.storage_id == row['storage_id']).values(pdf_exports=exports))
-                for kind in ('source', 'presentation'):
+                for kind in ('presentation', 'source'):
                     if exports.get(kind, {}).get('state') != 'queued':
                         continue
                     try:

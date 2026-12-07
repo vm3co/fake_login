@@ -135,6 +135,18 @@ export function pdfDownloadName(job, kind) {
   return reportDownloadName(job, kind === "source").replace(/\.(docx|pptx)$/i, kind === "source" ? "_doc.pdf" : "_ppt.pdf");
 }
 
+export function pdfPreviewCanvasSize(viewport, deviceRatio = 1) {
+  const { width, height } = viewport;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 ||
+      width > 12000 || height > 12000 || width * height > 8000000 ||
+      !Number.isFinite(deviceRatio) || deviceRatio <= 0) throw new Error("Preview dimensions exceed limits");
+  const ratio = Math.min(deviceRatio, 2, 12000 / width, 12000 / height, Math.sqrt(8000000 / (width * height)));
+  const size = { width: Math.floor(width * ratio), height: Math.floor(height * ratio), ratio };
+  if (size.width < 1 || size.height < 1 || size.width > 12000 || size.height > 12000 ||
+      size.width * size.height > 8000000) throw new Error("Preview dimensions exceed limits");
+  return size;
+}
+
 export function reportStillUpdating(job) {
   return ACTIVE_STATES.has(job?.status) || (job?.status === "completed" && job.pdf_enabled &&
     (!Object.keys(job.pdf_exports || {}).length || Object.values(job.pdf_exports).some(value => ["queued", "rendering"].includes(value.state))));

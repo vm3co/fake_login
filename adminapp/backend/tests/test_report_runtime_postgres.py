@@ -639,13 +639,15 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             identifier = await self.queue.identifier(self.user, job)
             async with self.store.transaction() as session:
                 row = await self.store.row(session, identifier)
-                self.assertEqual(row['pdf_exports']['source']['state'], 'rendering', row['pdf_exports'])
-                first = row['pdf_exports']['source']['token']
+                self.assertEqual(row['pdf_exports']['presentation']['state'], 'rendering', row['pdf_exports'])
+                self.assertEqual(row['pdf_exports']['source']['state'], 'queued')
+                first = row['pdf_exports']['presentation']['token']
+                self.assertTrue((Path(self.temp.name) / 'exchange' / first / 'input.pptx').is_file())
             await coordinator.tick()
             self.assertEqual(len(os.listdir(coordinator.exchange.fd)), 1)
-            await renderer_result('source')
-            await coordinator.tick()
             await renderer_result('presentation', False)
+            await coordinator.tick()
+            await renderer_result('source')
             await coordinator.tick()
             status = await self.queue.status(self.user, job)
             self.assertEqual(status['status'], 'completed')
@@ -711,7 +713,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             writer.write(stream)
             content = stream.getvalue()
             await coordinator.tick()
-            for kind in ('source', 'presentation'):
+            for kind in ('presentation', 'source'):
                 async with self.store.transaction() as session:
                     row = await self.store.row(session, identifier)
                 self.assertEqual(row['pdf_exports'][kind]['state'], 'rendering')
@@ -749,7 +751,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.tick()
             async with self.store.transaction() as session:
                 row = await self.store.row(session, identifier)
-                token = row['pdf_exports']['source']['token']
+                token = row['pdf_exports']['presentation']['token']
                 self.assertGreater(row['reserved_bytes'], len(b'original') + len(self.artifact.content))
             with self.assertRaisesRegex(StorageError, 'runtime_busy'):
                 await self.queue.set_mode('readonly')
@@ -764,7 +766,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             handle.close()
             await coordinator.tick()
             status = await self.queue.status(self.user, job)
-            self.assertEqual(status['pdf_exports']['source']['code'], 'pdf_timeout')
+            self.assertEqual(status['pdf_exports']['presentation']['code'], 'pdf_timeout')
             self.assertTrue(status['downloadable'])
             self.time += timedelta(seconds=241)
             await coordinator.tick()
@@ -799,7 +801,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.tick()
             async with self.store.transaction() as session:
                 row = await self.store.row(session, identifier)
-            handle = coordinator.exchange.lock(row['pdf_exports']['source']['token'])
+            handle = coordinator.exchange.lock(row['pdf_exports']['presentation']['token'])
             writer = PdfWriter()
             writer.add_blank_page(width=600, height=400)
             stream = BytesIO()
@@ -821,9 +823,9 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
                 async with self.store.download(self.user, identifier):
                     release.set()
                     await ticking
-                    self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['source']['state'], 'rendering')
+                    self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['presentation']['state'], 'rendering')
             await coordinator.tick()
-            self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['source']['state'], 'ready')
+            self.assertEqual((await self.queue.status(self.user, job))['pdf_exports']['presentation']['state'], 'ready')
         finally:
             release.set()
             if ticking is not None:
@@ -855,7 +857,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
         base_size = len(b'original') + len(self.artifact.content)
         try:
             await coordinator.tick()
-            for index, kind in enumerate(('source', 'presentation')):
+            for index, kind in enumerate(('presentation', 'source')):
                 with self.subTest(kind=kind):
                     async with self.store.transaction() as session:
                         row = await self.store.row(session, identifier)
@@ -917,7 +919,7 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.tick()
             async with self.store.transaction() as session:
                 row = await self.store.row(session, identifier)
-            handle = coordinator.exchange.lock(row['pdf_exports']['source']['token'])
+            handle = coordinator.exchange.lock(row['pdf_exports']['presentation']['token'])
             try:
                 writer = PdfWriter()
                 writer.add_blank_page(width=600, height=400)
@@ -932,11 +934,11 @@ class RuntimePostgresTests(unittest.IsolatedAsyncioTestCase):
             self.time += timedelta(hours=24)
             await coordinator.tick()
             self.assertEqual(os.listdir(coordinator.exchange.fd), [])
-            self.assertFalse((self.root / identifier / 'source.pdf').exists())
+            self.assertFalse((self.root / identifier / 'presentation.pdf').exists())
             async with self.store.transaction() as session:
                 row = await self.store.row(session, identifier)
             self.assertEqual(row['reserved_bytes'], len(b'original') + len(self.artifact.content))
-            self.assertEqual(row['pdf_exports']['source']['state'], 'failed')
+            self.assertEqual(row['pdf_exports']['presentation']['state'], 'failed')
             with self.assertRaisesRegex(StorageError, 'artifact_unavailable'):
                 async with self.store.download(self.user, identifier):
                     pass

@@ -178,18 +178,26 @@ def _replace_span(paragraph, start, end, replacement):
         raise PresentationGenerationError('template_target_mismatch')
 
 
+def _replace_tokens(shape, replacements):
+    targets = []
+    paragraphs = list(shape.text_frame.paragraphs)
+    for token, replacement in replacements.items():
+        matches = []
+        for index, paragraph in enumerate(paragraphs):
+            text = _text(paragraph)
+            offset = text.find(token)
+            while offset >= 0:
+                matches.append((index, offset, paragraph, token, replacement))
+                offset = text.find(token, offset + len(token))
+        if len(matches) != 1:
+            raise PresentationGenerationError('template_target_mismatch')
+        targets.extend(matches)
+    for _, offset, paragraph, token, replacement in sorted(targets, key=lambda target: target[:2], reverse=True):
+        _replace_span(paragraph, offset, offset + len(token), replacement)
+
+
 def _replace_token(shape, token, replacement):
-    matches = []
-    for paragraph in shape.text_frame.paragraphs:
-        text = _text(paragraph)
-        offset = text.find(token)
-        while offset >= 0:
-            matches.append((paragraph, offset))
-            offset = text.find(token, offset + len(token))
-    if len(matches) != 1:
-        raise PresentationGenerationError('template_target_mismatch')
-    paragraph, offset = matches[0]
-    _replace_span(paragraph, offset, offset + len(token), replacement)
+    _replace_tokens(shape, {token: replacement})
 
 
 def _value(report, key):
@@ -223,8 +231,8 @@ def _target(presentation, role):
 def _fill_text(presentation, manifest, report):
     roles = manifest['roles']
     _, cover = _target(presentation, roles['cover'])
-    for key in ('customer_name', 'project_name', 'doc_name'):
-        _replace_token(cover, f'[{key}]', _value(report, key))
+    _replace_tokens(cover, {f'[{key}]': _value(report, key)
+                           for key in ('customer_name', 'project_name', 'doc_name')})
     _, audience = _target(presentation, roles['audience'])
     marker = '測試對象為所有單位同仁所申請之電子郵件帳戶共'
     paragraphs = [paragraph for paragraph in audience.text_frame.paragraphs
@@ -235,8 +243,8 @@ def _fill_text(presentation, manifest, report):
     start = _text(paragraph).index(marker) + len(marker)
     _replace_span(paragraph, start, len(_text(paragraph)) - 1, _value(report, 'person_count'))
     _, method = _target(presentation, roles['method'])
-    for key in ('start_date', 'end_date', 'mtmpl_count'):
-        _replace_token(method, f'[{key}]', _value(report, key))
+    _replace_tokens(method, {f'[{key}]': _value(report, key)
+                            for key in ('start_date', 'end_date', 'mtmpl_count')})
     _, summary = _target(presentation, roles['summary'])
     entries = {
         '總受測人數': _value(report, 'person_count'),

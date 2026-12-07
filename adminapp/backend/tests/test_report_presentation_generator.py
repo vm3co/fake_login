@@ -13,7 +13,7 @@ from pptx.oxml.ns import qn
 from backend.core.report_docx_parser import parse_report_docx, parse_docx
 from backend.core.report_presentation_contract import MissingConfirmation, MissingItem, SourceRate, SourceValue
 from backend.core.report_presentation_generator import (
-    generate_fixed_presentation, PresentationGenerationError, _rate, _replace_token,
+    generate_fixed_presentation, PresentationGenerationError, _rate, _replace_token, _replace_tokens,
 )
 from backend.core.report_presentation_template import load_template
 from backend.core.report_presentation_template import TemplateUnavailable
@@ -203,6 +203,28 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(paragraph.text.replace('\v', '\n'), '  Example\nCustomer  ')
         self.assertEqual(len(paragraph._p.findall(qn('a:br'))), 1)
 
+    def test_source_template_tokens_are_preserved_in_cover_and_method(self):
+        values = {
+            'customer_name': 'ACME [project_name]',
+            'project_name': '[doc_name]',
+            'doc_name': '[customer_name]',
+            'start_date': '[end_date]',
+            'end_date': '[mtmpl_count]',
+            'mtmpl_count': '[start_date]',
+        }
+        report = replace(self.report, values={**self.report.values,
+            **{key: SourceValue(value) for key, value in values.items()}})
+        result = generate_fixed_presentation(report)
+        presentation = Presentation(BytesIO(result.content))
+        paragraphs = presentation.slides[0].shapes[0].text_frame.paragraphs
+        self.assertEqual([paragraph.text for paragraph in paragraphs],
+                         [values[key] for key in ('customer_name', 'project_name', 'doc_name')])
+        method = '\n'.join(shape.text for shape in presentation.slides[4].shapes if shape.has_text_frame)
+        self.assertIn('[end_date]~[mtmpl_count]', method)
+        self.assertIn('寄送[start_date]封', method)
+        self.assertEqual(self.summary_values(result.content)['每人受測郵件數量'], '[start_date]')
+        self.assertTrue(all(report.values[key].text == value for key, value in values.items()))
+
     def test_wrapped_cover_is_allowed_without_changing_font_size(self):
         report = replace(self.report, values={**self.report.values,
                          'customer_name': SourceValue('範例客戶公司名稱' * 4)})
@@ -254,6 +276,32 @@ class GeneratorTests(unittest.TestCase):
         cover.text_frame.paragraphs[1].runs[0].text = '[customer_name]'
         with self.assertRaisesRegex(PresentationGenerationError, 'template_target_mismatch'):
             _replace_token(cover, '[customer_name]', 'test')
+
+    def test_batch_tokens_in_same_paragraph_across_runs_preserve_source(self):
+        template, _ = load_template()
+        cover = Presentation(BytesIO(template)).slides[0].shapes[0]
+        cover.text_frame.clear()
+        paragraph = cover.text_frame.paragraphs[0]
+        for text in ('[customer_', 'name] | [project_', 'name] | [doc_name]'):
+            paragraph.add_run().text = text
+        _replace_tokens(cover, {'[customer_name]': ' [project_name]\nline ',
+                               '[project_name]': '[customer_name]', '[doc_name]': '[project_name]'})
+        self.assertEqual(paragraph.text.replace('\v', '\n'),
+                         ' [project_name]\nline  | [customer_name] | [project_name]')
+
+    def test_batch_tokens_validate_all_targets_before_mutation(self):
+        template, _ = load_template()
+        for invalid in ('missing', 'duplicate'):
+            with self.subTest(invalid=invalid):
+                cover = Presentation(BytesIO(template)).slides[0].shapes[0]
+                if invalid == 'duplicate':
+                    cover.text_frame.paragraphs[2].runs[0].text = '[project_name]'
+                before = cover.text
+                replacements = {'[customer_name]': 'changed',
+                                '[absent]' if invalid == 'missing' else '[project_name]': 'changed'}
+                with self.assertRaisesRegex(PresentationGenerationError, 'template_target_mismatch'):
+                    _replace_tokens(cover, replacements)
+                self.assertEqual(cover.text, before)
 
     def test_jpeg_and_tall_image_keep_original_ratio(self):
         stream = BytesIO()

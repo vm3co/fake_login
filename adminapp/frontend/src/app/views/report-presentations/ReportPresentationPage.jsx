@@ -113,9 +113,9 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
   }
 
   return (
-    <Box sx={{ maxWidth: 1200, mx: "auto", p: { xs: 2, sm: 3 }, minWidth: 0, "& *": { letterSpacing: 0 } }}>
-      <Typography component="h1" variant="h5" sx={{ mb: 3, fontWeight: 600 }}>報告轉簡報</Typography>
-      <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} spacing={1.5} sx={{ pb: 3, mb: 3, borderBottom: "1px solid", borderColor: "divider" }}>
+    <Box sx={{ maxWidth: 1600, mx: "auto", p: { xs: 2, sm: 3 }, minWidth: 0, "& *": { letterSpacing: 0 } }}>
+      <Typography component="h1" variant="h5" sx={{ mb: 2, fontWeight: 600 }}>報告轉簡報</Typography>
+      <Stack direction={{ xs: "column", sm: "row" }} alignItems={{ sm: "center" }} spacing={1.5} sx={{ pb: 2, mb: 2, borderBottom: "1px solid", borderColor: "divider" }}>
         <FormControl size="small" sx={{ flex: 1, minWidth: 0 }}>
           <InputLabel shrink id="report-job-label">目前工作</InputLabel>
           <Select displayEmpty labelId="report-job-label" label="目前工作" value={state.selected} onChange={event => state.choose(event.target.value)} disabled={Boolean(busy)} sx={{ "& .MuiSelect-select": { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} MenuProps={{ PaperProps: { sx: { maxWidth: "calc(100vw - 32px)", "& .MuiMenuItem-root": { whiteSpace: "normal", overflowWrap: "anywhere" } } } }}>
@@ -151,7 +151,8 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
           {!job ? (
             !state.error && <Stack direction="row" alignItems="center" spacing={1}><CircularProgress size={18} /><Typography variant="body2">讀取工作狀態中</Typography></Stack>
           ) : (
-            <>
+            <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: job.status === "completed" ? "minmax(260px, 320px) minmax(0, 1fr)" : "minmax(0, 1fr)" }, gap: 3, alignItems: "start" }}>
+              <Box component="section" aria-label="工作內容" sx={{ minWidth: 0 }}>
               <JobNameField key={`${job.job_id}:${job.display_name || ""}`} job={job} busy={busy} onRename={state.rename} />
               {job.original_filename && <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 2, overflowWrap: "anywhere" }}>原文件：{job.original_filename}</Typography>}
               <Stack direction="row" alignItems="center" spacing={1} sx={{ minHeight: 32, mb: 1 }} role="status" aria-live="polite">
@@ -175,12 +176,13 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
                 {waiting && <Button variant="contained" startIcon={<TaskAltIcon />} disabled={Boolean(busy) || expired || paused} onClick={state.confirm}>{busy === "confirm" ? "確認中" : "繼續產生，缺漏留空"}</Button>}
                 {working && <Button color="error" startIcon={<CancelIcon />} disabled={Boolean(busy) || state.cancelRequested} onClick={state.cancel}>取消工作</Button>}
               </Stack>
-              {job.status === "completed" && <Box sx={{ display: "grid", gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "minmax(0, 1fr) minmax(0, 1fr)" }, gap: 3 }}>
+              {job.status === "completed" && <Box sx={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 3 }}>
                 <Box component="section" aria-label="原始文件" sx={{ minWidth: 0 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>原始文件</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere", mb: 2 }}>{job.original_filename || "未記錄原文件名"}</Typography><Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button></Box>
-                <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, borderLeft: { md: "1px solid" }, borderTop: { xs: "1px solid", md: 0 }, borderColor: "divider", pl: { md: 3 }, pt: { xs: 3, md: 0 } }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>簡報成果</Typography><OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} /><Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button></Box>
+                <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, borderTop: "1px solid", borderColor: "divider", pt: 3 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>簡報成果</Typography><OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} /><Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button></Box>
               </Box>}
+              </Box>
               {job.status === "completed" && <ReportPdfPreview key={job.job_id} job={job} expired={expired} busy={busy} onDownload={state.downloadPdf} onRetry={state.retryPdf} />}
-            </>
+            </Box>
           )}
         </Box>
       )}

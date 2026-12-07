@@ -3,17 +3,17 @@
 | 項目 | 內容 |
 | --- | --- |
 | 核准 | 使用者2026-12-03明確要求「都提供、不須節省資源，直接轉換」，已核准實作 |
-| 狀態 | 原功能及命名／預覽補修已提交d93cebc；第8節鎖定補修已驗證、尚未提交，未push／代為部署 |
+| 狀態 | 原功能d93cebc、第8節鎖定補修9bdcf5b已提交；第9節標記／高DPI及第10節順序／右側預覽已驗證，依2026-12-07核准納入本次提交，未代為push／部署 |
 | 基準 | DPT-012已提交6f8fe7b；不修改DOCX原文契約、PPTX範本、任務同步或其他未提交功能 |
 | 交付 | 原DOCX／生成PPTX自動轉PDF、本人預覽與雙PDF下載、無網路renderer及故障清理 |
 
 ## 1. 使用者契約
 
-不是按需才生成。啟用PDF的runtime在PPTX發布時排入source與presentation兩份PDF；後端持續處理，不依賴瀏覽器開啟。active模式也會為未到期、沒有PDF狀態的既有工作補排。缺漏文件仍先完成既有本人確認／PPTX生成流程，不在上傳前或等待確認時轉PDF。
+不是按需才生成。啟用PDF的runtime在PPTX發布時排入兩份PDF，同一工作優先派送presentation、再派送source；已執行中的轉檔不強制中斷。後端持續處理，不依賴瀏覽器開啟。active模式也會為未到期、沒有PDF狀態的既有工作補排。缺漏文件仍先完成既有本人確認／PPTX生成流程，不在上傳前或等待確認時轉PDF。
 
 PPTX完成即可下載，PDF另有queued／rendering／ready／failed狀態。失敗不改PPTX完成狀態；本人可在active及原期限內明確retry，其他模式不接新重試。同一份ready輸出重複預覽／下載不重轉；改簡報檔名只改下載名稱，不改內容／雜湊／期限。原文件PDF沿原DOCX主檔名加_doc.pdf，簡報PDF沿自訂PPTX主檔名加_ppt.pdf。
 
-預覽提供原始DOCX／簡報PPTX分頁、頁碼、上一頁／下一頁、縮放、符合寬度、全螢幕及兩種PDF下載。只是靜態PDF畫面，不提供Office編輯、動畫、投影片播放、外部連結或表單互動。PDF.js以canvas畫頁，停用eval／XFA／annotation渲染，對異常尺寸及超大像素頁拒絕配置。切工作／分頁／離頁會中止取得檔案並銷毀PDF worker。
+預覽提供簡報PPTX／原始DOCX分頁、頁碼、上一頁／下一頁、縮放、符合寬度、全螢幕及兩種PDF下載。只是靜態PDF畫面，不提供Office編輯、動畫、投影片播放、外部連結或表單互動。PDF.js以canvas畫頁，停用eval／XFA／annotation渲染，對異常尺寸及超大像素頁拒絕配置。桌面右側固定可見、手機上下排列；同工作切文件分頁保留已載入PDF與各自頁碼／縮放／捲動位置。切工作／離頁／到期才中止取得檔案並銷毀PDF worker，不建立持久快取。
 
 ## 2. 無外送與隔離架構
 
@@ -115,7 +115,7 @@ python -m backend.scripts.report_storage_admin migrate-pdf --confirm-database <d
 
 ## 8. 審查第1、2項：PDF鎖定與發布等待補修
 
-依使用者2026-12-04指示，先將原DPT-013與第7節補修提交為d93cebc，共43個相關檔案，不含既有任務API／資料模型／路由等無關修改，未push。第1至7節的未提交敘述屬當時紀錄，以本節與狀態列為目前交接狀態；下列新補修尚未提交。
+依使用者2026-12-04指示，先將原DPT-013與第7節補修提交為d93cebc，共43個相關檔案，不含既有任務API／資料模型／路由等無關修改，未push。第1至7節的未提交敘述屬當時紀錄。下列鎖定補修已依使用者2026-12-07指示提交為9bdcf5b，共4個相關檔案，未push；以狀態列及第9節為目前交接狀態。
 
 1. PPTX發布完成後，worker可能仍持有原檔獨占鎖。PDF派送遇BlockingIOError時，改為保留queued並結束本輪，等待worker解鎖；不改為永久失敗、不新增交換請求或預留配額。
 2. API的240秒deadline只用於尚無renderer結果。已完成的result.json／PDF若因本人下載持鎖而等候發布，保留原token與結果，解鎖後直接發布，不重轉、不重設期限；coordinator重啟也能接續。原工作到期仍優先拒絕發布並清理，不延長24小時期限。
@@ -123,3 +123,38 @@ python -m backend.scripts.report_storage_admin migrate-pdf --confirm-database <d
 新增三項專用PostgreSQL回歸：worker持鎖時雙PDF維持queued，解鎖後自動完成；原DOCX與PPTX持續有效下載跨過240秒並重建coordinator，原結果仍可發布、內容及配額／到期時間正確；結果已完成但工作到期時清除交換檔案與預留、拒絕下載並清理原件。前兩項均先在舊控制流重現失敗，再於修正後通過。跨deadline使用測試時鐘每次推進50秒並讀取一個位元組維持合法心跳，不宣稱實等240秒或重新驗證30分鐘串流。
 
 完整runtime／storage共47項測試全數通過，82.148秒、0 skipped；定向IDE診斷與git diff --check通過。日誌為/tmp/dpt-pdf-lock-regression.log。本次沒有前端、DB結構或renderer協定變更，也沒有處理審查第3項範本標記碰撞、第4項高DPI畫布限制。使用隔離網路／專用暫存PG，不連現有業務DB、不部署／重啟現有服務。
+
+## 9. 審查第3、4項：來源標記與高DPI補修
+
+2026-12-07先提交第8節後開始下列補修；尚未提交、未push，不混入既有無關修改。
+
+1. 封面／方法頁改為在原始文字框一次定位並驗證全部標記，依段落與位置由後往前填入。來源文字中的其他欄位標記不會被再次搜尋或替換，保留原文；全部目標驗證完成後才寫入，缺少／重複的範本標記仍拒絕。不更動範本、字級、陰影、缺漏確認或原結論內容。
+2. 預覽先計算含devicePixelRatio的實際backing-store寬高，再配置canvas；渲染倍率受DPR最多2、單邊12,000像素、總像素8,000,000共同限制。高DPI必要時降低倍率，canvas尺寸與PDF.js transform採同一計算；原CSS頁面尺寸及非有限／零／超大頁面防護保留，無效結果不配置canvas。
+
+新增3項生成器回歸：封面與方法來源含其他欄位標記的完整PPTX生成、同段落跨run與來源換行、缺少／重複標記在任何寫入前拒絕。完整生成測試先重現template_target_mismatch，修正後通過；生成器24項亦全數通過，含原格式／陰影與未修改頁面檢查。
+
+前端新增2項工具測試，涵蓋DPR1／1.25／1.5／2／3、精確像素與邊長邊界、非有限／非法／超限尺寸。既有Nginx瀏覽器腳本擴充DPR1／2，兩者皆驗證雙PDF非空白、實際canvas不超8MP／12k、桌面1366×1000／手機390×844不溢出、下載名稱及位元組、重載與零外部請求／pageerror；DPR2另在200%放大時確認原本會超限且實際降低倍率。
+
+最終全部11個報告測試模組227項通過，195.771秒、0 skipped；前端工具34項、觸及檔案lint、production build、定向IDE診斷及git diff --check通過。初期無網路回歸跳過的1項DB驗收已由此次完整專用PG測試補跑，不把跳過算通過。沒有重新宣稱Windows PowerPoint人工視覺驗收或完整業務main lifespan驗收。
+
+report_release.py覆蓋清單加入生成器，避免尚未提交的來源標記修正在乾淨匯出遺漏。匯出629檔，全部覆蓋檔及manifest SHA與工作區吻合；無關API／routes仍用HEAD，排除.env／憑證／測試產物。本次無DB結構、renderer協定、API或部署參數變更。
+
+隔離證據：/tmp/dpt-review34-all-tests.log、/tmp/dpt-review34-build.log、/tmp/dpt-review34-browser-dpr1、/tmp/dpt-review34-browser-dpr2；匯出來源/tmp/dpt-review34-release。均為合成資料，不含客戶文件，不代表現有服務已套用修正。
+
+## 10. PPTX優先與右側持續預覽
+
+依使用者2026-12-07要求調整，未要求新增commit，因此保留第9節與本節為未提交變更；HEAD仍9bdcf5b，不代為push／部署。
+
+- 同一工作已排的雙PDF優先派送presentation（input.pptx），完成或失敗後才派source；新工作與active補排均適用，不打斷已執行的renderer。仍沿用單工、原deadline／配額／期限。
+- 完成工作採左側資訊／下載、右側sticky預覽，預設停在簡報PPTX；桌面首屏可見，左側內容捲動時右側仍可操作，文件畫面本身獨立捲動。手機維持單欄，不擠成兩個窄欄。
+- 同工作兩份PDF各有獨立預覽元件，第一次開啟才取檔；切換只隱藏／顯示，不銷毀worker或重設頁碼／縮放／捲動。另一份PDF後來ready、刷新工作狀態或改名，不重新取得已載入PDF。每份畫布仍受第9節8MP／12k限制，最多保留目前工作的兩份文件，不做跨工作或磁碟持久快取。
+- 切工作／新增轉換／離頁會釋放兩份文件；到期移除所有畫布、銷毀worker並停止取檔，回到工作仍從預設簡報第1頁重新授權載入。失敗時保留明確重新載入操作，不無限重試。
+- 全螢幕縮放選單改掛在預覽子樹，避免選單portal落在全螢幕區域外而無法操作。
+
+驗收：專用PG的runtime／storage共47項全數通過（81.628秒、0 skipped），包括PPTX優先／失敗仍轉DOCX、檔案鎖、逾時、到期與配額。前端工具34項、觸及檔案lint、production build及IDE診斷通過。真實Nginx＋production前端、只有合成API／身分mock，DPR1／2皆通過桌面1366×1000、筆電1366×768與手機390×844。
+
+瀏覽器直接驗證右側位置與sticky、預設簡報首屏、雙canvas非空白、8MP／12k、頁碼／縮放／捲動保留、DOCX稍後ready、工作刷新／改名不增加PDF請求、雙PDF下載及位元組、全螢幕縮放；離開工作再開會重新取檔、回到第1頁，到期兩畫布歸零且切分頁不再取檔。零外部請求／pageerror；不宣稱重新執行整個業務main lifespan或客戶文件人工視覺驗收。
+
+證據：/tmp/dpt-preview-side-backend-final.log、/tmp/dpt-preview-side-build.log、/tmp/dpt-preview-side-browser-dpr1、/tmp/dpt-preview-side-browser-dpr2。只在本次內部測試網路使用專用暫存PG與唯讀Nginx，不操作現有業務DB或服務。
+
+提交交接：使用者於2026-12-07核准提交第9、10節，兩節先前「未提交」敘述為當時紀錄。本次僅收錄12個報告相關程式／測試／文件，不含既有無關API、資料模型、路由或其他頁面修改。提交前另重跑前端工具34項、定向lint及5個Python檔案語法檢查，均通過；完整隔離回歸、production build及DPR1／2瀏覽器驗證沿用上述結果，本輪不冒稱重跑。未push、部署、重啟服務或操作業務DB。

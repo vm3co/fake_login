@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canUseReports, reportSessionKey, clearReportSession, readReportJobs, saveReportJobs,
-  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName, droppedReportFile, reportJobError, validOutputName, pdfDownloadName, reportStillUpdating
+  validateReportFile, validatePresentationDownload, REPORT_MIME, SOURCE_MIME, reportClient, reportStateLabel, reportJobLabel, reportDownloadName, droppedReportFile, reportJobError, validOutputName, pdfDownloadName, reportStillUpdating, pdfPreviewCanvasSize
 } from "../src/app/views/report-presentations/reportPresentation.js";
 
 const identifier = "12345678-1234-1234-1234-123456789012";
@@ -121,4 +121,32 @@ test("automatic PDF polling and names preserve independent original/presentation
   const client = reportClient({ get: async () => ({ headers: { "content-type": "application/pdf" }, data: new Blob(["%PDF-probe"]) }) });
   assert.equal(await (await client.pdf(identifier, "source")).text(), "%PDF-probe");
   await assert.rejects(client.pdf(identifier, "wrong"));
+});
+
+test("PDF backing canvas respects pixel and dimension limits at every device ratio", () => {
+  assert.deepEqual(pdfPreviewCanvasSize({ width: 2000, height: 3000 }, 1), { width: 2000, height: 3000, ratio: 1 });
+  assert.deepEqual(pdfPreviewCanvasSize({ width: 2000, height: 1000 }, 2), { width: 4000, height: 2000, ratio: 2 });
+  assert.deepEqual(pdfPreviewCanvasSize({ width: 6000, height: 10 }, 2), { width: 12000, height: 20, ratio: 2 });
+  for (const viewport of [{ width: 2000, height: 3000 }, { width: 7000, height: 1000 }, { width: 7000, height: 100 }]) {
+    for (const deviceRatio of [1, 1.25, 1.5, 2, 3]) {
+      const size = pdfPreviewCanvasSize(viewport, deviceRatio);
+      assert.ok(size.width > 0 && size.width <= 12000);
+      assert.ok(size.height > 0 && size.height <= 12000);
+      assert.ok(size.width * size.height <= 8000000);
+      assert.ok(size.ratio > 0 && size.ratio <= Math.min(deviceRatio, 2));
+      assert.equal(size.width, Math.floor(viewport.width * size.ratio));
+      assert.equal(size.height, Math.floor(viewport.height * size.ratio));
+    }
+  }
+  assert.ok(pdfPreviewCanvasSize({ width: 2000, height: 3000 }, 2).ratio < 2);
+  assert.equal(pdfPreviewCanvasSize({ width: 7000, height: 100 }, 2).width, 12000);
+});
+
+test("PDF canvas rejects invalid or oversized dimensions before allocation", () => {
+  for (const viewport of [
+    { width: 0, height: 1 }, { width: -1, height: 1 }, { width: NaN, height: 1 },
+    { width: 1, height: Infinity }, { width: 1, height: 0.1 },
+    { width: 12001, height: 1 }, { width: 1, height: 12001 }, { width: 2000, height: 4001 }
+  ]) assert.throws(() => pdfPreviewCanvasSize(viewport, 1));
+  for (const ratio of [0, -1, NaN, Infinity]) assert.throws(() => pdfPreviewCanvasSize({ width: 100, height: 100 }, ratio));
 });
