@@ -1,0 +1,9 @@
+**
+!Dockerfile.nginx
+!nginx/
+!nginx/nginx.conf
+!nginx/proxy_params_common
+!adminapp/
+!adminapp/frontend/
+!adminapp/frontend/dist/
+!adminapp/frontend/dist/**
