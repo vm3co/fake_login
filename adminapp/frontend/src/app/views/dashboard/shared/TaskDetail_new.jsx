@@ -242,7 +242,11 @@ export default function TaskDetail(props) {
   }
 }
 
-function TaskDetailContent({ task, open, onClose, source }) {
+function TaskDetailContent({ task, open, onClose, source: sourceProp }) {
+  // 父層每次重新渲染都會用 detailSource() 產生新的 source 物件；
+  // key 已等於 source.key，所以同一個實例內的來源固定不變，在此鎖定第一次的值，
+  // 避免 fetchTaskLogs 因物件參照變動而重建，導致明細 API 被反覆呼叫、畫面閃爍。
+  const [source] = useState(sourceProp);
   const storageId = source.key;
   const alive = useRef(true);
   const logRequest = useRef(null);
