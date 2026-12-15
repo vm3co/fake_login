@@ -16,8 +16,9 @@ export default function useSendtaskList() {
     const { createController } = useAbortOnUnmount();  //控制網頁關閉時結束api
     const { isAuthenticated, user } = useAuth();
 
-    // 客戶帳號使用 useCustomer hook，不走此處的管理員 API
-    const isCustomer = user?.user_type === "customer";
+    // 客戶帳號使用 useCustomer hook，不走此處的管理員 API；
+    // 平台管理員沒有任務權限（後端 get_sendtask_scope 回 403），同樣略過
+    const isCustomer = user?.user_type === "customer" || user?.user_type === "platform_admin";
 
     // 用於追蹤所有進行中的請求
     const activeRequestsRef = useRef(new Set());
