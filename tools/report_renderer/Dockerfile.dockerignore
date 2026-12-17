@@ -1,0 +1,8 @@
+**
+!adminapp/
+!adminapp/backend/
+!adminapp/backend/scripts/
+!adminapp/backend/scripts/report_render_worker.py
+!tools/
+!tools/report_renderer/
+!tools/report_renderer/Dockerfile
