@@ -162,6 +162,13 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
                 {working && !waiting ? <CircularProgress size={18} /> : job.status === "completed" && !expired ? <TaskAltIcon color="success" /> : null}
                 <Typography sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>{expired ? "已到期" : state.cancelRequested ? "取消中" : reportStateLabel(job)}</Typography>
               </Stack>
+              {job.status === "completed" && (
+                <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, my: 2, p: 2, border: "2px solid", borderColor: "primary.main", borderRadius: 1, bgcolor: "action.hover" }}>
+                  <Typography component="h3" variant="h6" sx={{ fontWeight: 700 }}>簡報成果</Typography>
+                  <OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} />
+                  <Button fullWidth size="large" variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button>
+                </Box>
+              )}
               <Typography variant="caption" color="text.secondary" display="block">建立時間：{dateLabel(job.created_at)}</Typography>
               {job.expires_at && <Typography variant="caption" color="text.secondary" display="block">下載期限：{dateLabel(job.expires_at)}</Typography>}
               {jobError && <Alert severity="error" sx={{ mt: 2 }}>{jobError}</Alert>}
@@ -181,7 +188,6 @@ function ReportWorkspace({ sessionKey, onUnauthorized }) {
               </Stack>
               {job.status === "completed" && <Box sx={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 3 }}>
                 <Box component="section" aria-label="原始文件" sx={{ minWidth: 0 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>原始文件</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere", mb: 2 }}>{job.original_filename || "未記錄原文件名"}</Typography><Button variant="outlined" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.source_downloadable} onClick={() => state.download(true)}>{busy === "source" ? "下載中" : "下載原始 DOCX"}</Button></Box>
-                <Box component="section" aria-label="簡報成果" sx={{ minWidth: 0, borderTop: "1px solid", borderColor: "divider", pt: 3 }}><Typography component="h3" variant="subtitle1" sx={{ fontWeight: 600 }}>簡報成果</Typography><OutputNameField key={`${job.job_id}:${job.output_filename || ""}`} job={job} busy={busy} onRename={state.renameOutput} /><Button variant="contained" startIcon={<DownloadIcon />} disabled={Boolean(busy) || expired || !job.downloadable} onClick={() => state.download()}>{busy === "download" ? "下載中" : "下載 PPTX"}</Button></Box>
               </Box>}
               </Box>
               {job.status === "completed" && <ReportPdfPreview key={job.job_id} job={job} expired={expired} busy={busy} onDownload={state.downloadPdf} onRetry={state.retryPdf} />}
