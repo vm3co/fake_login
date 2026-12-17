@@ -118,7 +118,8 @@ async def main(options):
 
         assert sql('SELECT count(*) FROM job_runs') == '0'
         assert (await client.get('/')).status_code == 200
-        for path in ('/backend/resources/report_presentation/v1/template.pptx', '/var/lib/report-presentations/source.docx'):
+        for path in ('/backend/resources/report_presentation/v1/template.pptx', '/backend/resources/report_presentation/v2/template.pptx',
+                     '/var/lib/report-presentations/source.docx'):
             response = await client.get(path)
             assert not response.content.startswith(b'PK\x03\x04')
         passed('image-contained frontend/main lifespan/login and private-file static isolation')

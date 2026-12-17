@@ -30,7 +30,8 @@ RUN pip install --no-cache-dir --upgrade pip \
 # 由於 WORKDIR 已經是 /app，這裡用 "." 即可，寫法更簡潔
 COPY . .
 RUN test -f frontend/dist/index.html \
-    && test -f backend/resources/report_presentation/v1/template.pptx \
+    && test -f backend/resources/report_presentation/v2/template.pptx \
+    && test -f backend/resources/report_presentation/v2/manifest.json \
     && test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 
 # 6. 安全性優化：建立並切換到非 root 使用者 (選用，但強烈建議)

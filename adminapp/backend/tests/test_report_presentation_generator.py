@@ -52,9 +52,13 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn('寄送-5封', method)
         template, _ = load_template()
         with ZipFile(BytesIO(template)) as original, ZipFile(BytesIO(result.content)) as output:
-            for page in (2, 7, 8, 26, 29):
+            for page in (2, 7, 8, 29):
                 name = f'ppt/slides/slide{page}.xml'
                 self.assertEqual(original.read(name), output.read(name))
+            # 原第 26 頁只允許把 [final] 換成來源值，其餘內容與範本相同。
+            expected = original.read('ppt/slides/slide26.xml').decode('utf-8').replace('[final]', 'Example')
+            self.assertEqual(ET.tostring(ET.fromstring(expected.encode('utf-8')), method='c14n'),
+                             ET.tostring(ET.fromstring(output.read('ppt/slides/slide26.xml')), method='c14n'))
         self.assertTrue(result.intermediate)
         self.assertEqual(result.warnings, ())
 
@@ -327,3 +331,42 @@ class GeneratorTests(unittest.TestCase):
         generate_fixed_presentation(self.report)
         self.assertEqual(sha256(load_template()[0]).hexdigest(), before)
         self.assertEqual(self.report.values['customer_name'].text, 'Example Customer')
+
+    def conclusion_runs(self, content):
+        presentation = Presentation(BytesIO(content))
+        shape = next(shape for shape in presentation.slides[25].shapes
+                     if shape.has_text_frame and '類型信件較容易引起同仁注意' in shape.text_frame.text)
+        return shape, [run for paragraph in shape.text_frame.paragraphs for run in paragraph.runs]
+
+    def test_final_filled_in_red_run_only(self):
+        result = generate_fixed_presentation(self.report)
+        shape, runs = self.conclusion_runs(result.content)
+        self.assertNotIn('[final]', shape.text_frame.text)
+        self.assertIn('「Example」類型信件', shape.text_frame.text)
+        filled = [run for run in runs if run.text == 'Example']
+        self.assertEqual(len(filled), 1)
+        self.assertEqual(str(filled[0].font.color.rgb), 'FF0000')
+        self.assertTrue(all(run.font.color.type is None for run in runs if run is not filled[0]))
+
+    def test_confirmed_missing_final_left_blank(self):
+        missing = (MissingItem('final', 'no_opens'),)
+        report = replace(self.report, values={**self.report.values, 'final': SourceValue(None)}, missing_items=missing)
+        with self.assertRaisesRegex(ValueError, 'missing_confirmation_required'):
+            generate_fixed_presentation(report)
+        result = generate_fixed_presentation(report, self.confirmation(report))
+        shape, _ = self.conclusion_runs(result.content)
+        self.assertIn('「」類型信件', shape.text_frame.text)
+        self.assertEqual(result.warnings, missing)
+
+    def test_unreported_missing_final_refused(self):
+        report = replace(self.report, values={**self.report.values, 'final': SourceValue(None)})
+        with self.assertRaisesRegex(PresentationGenerationError, 'incomplete_report') as raised:
+            generate_fixed_presentation(report)
+        self.assertEqual(raised.exception.target, 'final')
+
+    def test_long_final_fails_without_truncating(self):
+        value = '、'.join(['很長的郵件種類名稱'] * 40)
+        report = replace(self.report, values={**self.report.values, 'final': SourceValue(value)})
+        with self.assertRaisesRegex(PresentationGenerationError, 'text_overflow') as raised:
+            generate_fixed_presentation(report)
+        self.assertEqual(raised.exception.target, 'conclusion')

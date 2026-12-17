@@ -13,7 +13,7 @@ BOUNDARIES = ('upload', 'entries', 'xml_depth', 'zip_entry', 'zip_total', 'zip_r
 
 def build_document(case):
     from backend.tests.test_report_docx_parser import synthetic_document
-    from backend.tests.test_report_docx_results import add_statistics, add_figures
+    from backend.tests.test_report_docx_results import add_statistics, add_figures, refresh_opening_table
 
     document = synthetic_document()
     cover = document.tables[0].cell(0, 0)
@@ -30,6 +30,7 @@ def build_document(case):
                   'sender@example.invalid', '')
         for cell, value in zip(table.add_row().cells, values):
             cell.text = value
+    refresh_opening_table(document)
     if case == 'missing':
         cover.paragraphs[0].text = ''
         document.tables[1].cell(1, 3).text = ''
@@ -127,8 +128,12 @@ def validate_output(report, generated):
     checks.append({'requirement': 'A', 'source': '表1受測人數', 'output_role': 'audience',
                    'expected': f'帳戶共{report.values["person_count"].text or ""}個', 'actual': audience, 'status': 'passed'})
 
-    def normalized(slide):
+    def normalized(slide, final=None):
         root = etree.fromstring(etree.tostring(slide._element))
+        if final is not None:
+            for node in root.iter(qn('a:t')):
+                if node.text == '[final]':
+                    node.text = final
         for field in root.iter(qn('a:fld')):
             if field.get('type') == 'slidenum':
                 for node in field.iter(qn('a:t')):
@@ -139,7 +144,8 @@ def validate_output(report, generated):
     for slide in original.slides:
         if str(slide.part.partname).lstrip('/') not in touched:
             assert normalized(slide) == normalized(output_slide(str(slide.part.partname).lstrip('/')))
-    record('B', '原第26頁語意/XML（僅頁碼可變）', 'conclusion', normalized(original.slides[25]),
+    record('B', '原第26頁語意/XML（僅頁碼與[final]可變）', 'conclusion',
+           normalized(original.slides[25], report.values['final'].text or ''),
            normalized(output_slide(str(original.slides[25].part.partname).lstrip('/'))))
     for number, slide in enumerate(output.slides, 1):
         for field in slide._element.iter(qn('a:fld')):

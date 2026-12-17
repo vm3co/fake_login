@@ -7,7 +7,8 @@ from zipfile import BadZipFile, ZipFile
 from backend.core.report_presentation_contract import CONTRACT_VERSION, FIGURE_ORDER
 
 
-RESOURCE_DIRECTORY = Path(__file__).resolve().parent.parent / 'resources' / 'report_presentation' / 'v1'
+TEMPLATE_VERSION = 'v2'
+RESOURCE_DIRECTORY = Path(__file__).resolve().parent.parent / 'resources' / 'report_presentation' / TEMPLATE_VERSION
 NS = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main'}
 
 
@@ -20,7 +21,7 @@ def load_template() -> tuple[bytes, dict]:
         manifest = json.loads((RESOURCE_DIRECTORY / 'manifest.json').read_text())
         data = (RESOURCE_DIRECTORY / 'template.pptx').read_bytes()
         if (manifest['contract_version'] != CONTRACT_VERSION
-                or manifest['template_version'] != 'v1'
+                or manifest['template_version'] != TEMPLATE_VERSION
                 or manifest['template_id'] != 'report_presentation'
                 or manifest['slide_count'] != 29
                 or hashlib.sha256(data).hexdigest() != manifest['sha256']):
@@ -31,7 +32,7 @@ def load_template() -> tuple[bytes, dict]:
             slides = presentation.findall('p:sldIdLst/p:sldId', NS)
             if len(slides) != manifest['slide_count']:
                 raise ValueError('invalid_slide_count')
-            expected = {'cover', 'audience', 'method', 'mail_list', 'summary'}
+            expected = {'cover', 'audience', 'method', 'mail_list', 'summary', 'conclusion'}
             expected.update(f'figure_{figure:02d}' for figure in FIGURE_ORDER)
             if set(manifest['roles']) != expected:
                 raise ValueError('invalid_roles')

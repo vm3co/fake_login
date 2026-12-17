@@ -1,5 +1,7 @@
 import hashlib
 import posixpath
+import re
+import unicodedata
 import warnings
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -35,6 +37,11 @@ CAPTIONS = {
     MAIL_HEADERS: ('測試信件種類與主題摘要表', '測試信件主題'),
 }
 OLE_SIGNATURE = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
+OPENING_CAPTION = '各單位信件開啟之統計表'
+OPENING_FIRST_HEADERS = ('單位', '信件數')
+OPENING_LAST_HEADER = '開啟次數'
+OPENING_TOTAL_LABEL = '總計'
+FINAL_SEPARATOR = '、'
 
 
 class DocumentError(ValueError):
@@ -256,6 +263,88 @@ def _table_context(table):
     return ''
 
 
+def _opening_count(text):
+    compact = _normalize(unicodedata.normalize('NFKC', text))
+    if re.fullmatch(r'[0-9]+', compact):
+        return int(compact)
+    if re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{3})+', compact):
+        return int(compact.replace(',', ''))
+    return None
+
+
+def _final_category(tables, skip_index, mail_rows, limits):
+    """結論頁 [final]：信件開啟次數最多的信件之郵件種類。
+
+    這是主計畫唯一核准的數值例外：只比較「各單位信件開啟之統計表」總計列中
+    各信件的數字大小並取最大值，不做任何計算、補值或推算。並列時依郵件清單順序
+    列出不重複的郵件種類；無法唯一判定時回傳缺漏原因。
+    回傳 (文字或 None, 缺漏原因, 來源位置)。
+    """
+    candidates = []
+    for index, table in enumerate(tables):
+        if index == skip_index or not table.rows:
+            continue
+        header = _row_cells(table.rows[0])
+        columns = sorted(header)
+        if len(columns) < 4 or any(header[column] is None or _has_object(header[column]._tc) for column in columns):
+            continue
+        labels = [_normalize(_cell_text(header[column])) for column in columns]
+        if tuple(labels[:2]) == OPENING_FIRST_HEADERS and labels[-1] == OPENING_LAST_HEADER:
+            candidates.append((index, table, columns, labels))
+    if len(candidates) > 1:
+        contextual = [candidate for candidate in candidates if OPENING_CAPTION in _table_context(candidate[1])]
+        if len(contextual) == 1:
+            candidates = contextual
+    if len(candidates) != 1:
+        return None, 'ambiguous' if candidates else 'not_found', 'opening_table'
+    index, table, columns, labels = candidates[0]
+    location = f'table.{index}.total'
+    totals = []
+    for row in table.rows[1:]:
+        cells = _row_cells(row)
+        first = cells.get(columns[0])
+        if first is not None and _normalize(_cell_text(first)) == OPENING_TOTAL_LABEL:
+            totals.append(cells)
+    if len(totals) != 1:
+        return None, 'ambiguous' if totals else 'not_found', location
+    if not mail_rows:
+        return None, 'mail_rows_unavailable', location
+    numbers = [_normalize(row[0].text) if row[0].text is not None else None for row in mail_rows]
+    mail_labels = labels[2:-1]
+    if (None in numbers or len(set(numbers)) != len(numbers) or len(set(mail_labels)) != len(mail_labels)
+            or set(numbers) != set(mail_labels)):
+        return None, 'mail_mismatch', location
+    counts = {}
+    for column, label in zip(columns[2:-1], mail_labels):
+        cell = totals[0].get(column)
+        if cell is None or _has_object(cell._tc):
+            return None, 'unsupported_structure', location
+        text = _cell_text(cell)
+        if not text.strip():
+            return None, 'empty', location
+        count = _opening_count(text)
+        if count is None:
+            return None, 'invalid_number', location
+        counts[label] = count
+    highest = max(counts.values())
+    if highest == 0:
+        return None, 'no_opens', location
+    categories, seen = [], set()
+    for row, number in zip(mail_rows, numbers):
+        if counts[number] != highest:
+            continue
+        category = row[1].text
+        if category is None or not category.strip():
+            return None, 'category_missing', location
+        if _normalize(category) not in seen:
+            seen.add(_normalize(category))
+            categories.append(category)
+    text = FINAL_SEPARATOR.join(categories)
+    if len(text) > limits.cell_characters:
+        _fail('resource_limit')
+    return text, '', location
+
+
 def parse_docx(data: bytes, limits: Limits = DEFAULT_LIMITS, *, include_results: bool = False) -> ParsedReport:
     try:
         _preflight(data, limits)
@@ -385,6 +474,11 @@ def parse_docx(data: bytes, limits: Limits = DEFAULT_LIMITS, *, include_results:
             figures, figure_missing, figure_locations = extract_figures(document, limits)
             missing.extend(figure_missing)
             locations.update(figure_locations)
+            final, final_reason, locations['final'] = _final_category(
+                tables, 0 if cover_found else None, mail_rows, limits)
+            values['final'] = SourceValue(final)
+            if final is None:
+                missing.append(MissingItem('final', final_reason))
         return ParsedReport(hashlib.sha256(data).hexdigest(), str(uuid4()), values,
                             tuple(missing), mail_rows=tuple(mail_rows), source_locations=locations,
                             people_rates=people_rates, message_rates=message_rates, figures=figures)

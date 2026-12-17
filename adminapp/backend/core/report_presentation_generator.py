@@ -36,7 +36,7 @@ class GeneratedPresentation:
 def _validate_report(report):
     missing = {item.target for item in report.missing_items}
     for key in ('customer_name', 'project_name', 'doc_name', 'person_count',
-                'start_date', 'end_date', 'mtmpl_count', 'total_mail_count'):
+                'start_date', 'end_date', 'mtmpl_count', 'total_mail_count', 'final'):
         if key not in report.values or (report.values[key].text is None and key not in missing):
             raise PresentationGenerationError('incomplete_report', key)
     for category, rates in (('people_rates', report.people_rates), ('message_rates', report.message_rates)):
@@ -106,7 +106,7 @@ def _line_count(text, width, size):
 
 
 def _check_layout(presentation, manifest):
-    for role_name in ('cover', 'audience', 'method'):
+    for role_name in ('cover', 'audience', 'method', 'conclusion'):
         _, shape = _target(presentation, manifest['roles'][role_name])
         frame = shape.text_frame
         available_width = (shape.width - frame.margin_left - frame.margin_right) / 12700
@@ -270,6 +270,9 @@ def _fill_text(presentation, manifest, report):
         if len(paragraphs) != 1 or not _text(paragraphs[0]):
             raise PresentationGenerationError('template_target_mismatch')
         _replace_span(paragraphs[0], 0, len(_text(paragraphs[0])), text)
+    # 結論頁只替換 [final]，其餘文字與格式（含紅色字）保持範本原樣。
+    _, conclusion = _target(presentation, roles['conclusion'])
+    _replace_token(conclusion, '[final]', _value(report, 'final'))
 
 
 def _replace_figures(presentation, manifest, report):
@@ -402,7 +405,7 @@ def _generate_presentation(report, confirmation, *, include_mail):
     stream = BytesIO()
     presentation.save(stream)
     output = BytesIO()
-    changed = {manifest['roles'][role]['part'] for role in ('cover', 'audience', 'method', 'summary')}
+    changed = {manifest['roles'][role]['part'] for role in ('cover', 'audience', 'method', 'summary', 'conclusion')}
     picture_parts = {manifest['roles'][f'figure_{number:02d}']['part'] for number in range(1, 13)}
     changed.update(picture_parts)
     changed.update(_relationship_part(part) for part in picture_parts)

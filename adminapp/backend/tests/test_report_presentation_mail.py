@@ -30,7 +30,14 @@ class MailPaginationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.report = synthetic_report()
         data, _ = load_template()
-        cls.table = next(shape.table for shape in Presentation(BytesIO(data)).slides[6].shapes if shape.has_table)
+        slide = Presentation(BytesIO(data)).slides[6]
+        table_shape = next(shape for shape in slide.shapes if shape.has_table)
+        cls.table = table_shape.table
+        # 表格下緣上限取自範本本身（v2 列高 2.37cm），且不得壓到頁碼區。
+        cls.table_bottom = table_shape.top + table_shape.height
+        cls.footer_top = min(shape.top for shape in slide.shapes
+                             if shape.is_placeholder and shape.placeholder_format.type is not None
+                             and 'SLIDE_NUMBER' in str(shape.placeholder_format.type))
 
     def confirmation(self, report):
         return MissingConfirmation(report.source_sha256, report.parse_revision, report.missing_items, True)
@@ -111,7 +118,8 @@ class MailPaginationTests(unittest.TestCase):
             self.assertEqual([cell.text for cell in table.rows[0].cells], ['郵件', '郵件種類', '郵件主題', '寄件者', '附件'])
             self.assertEqual(ET.tostring(table._tbl.tr_lst[0], method='c14n'),
                              ET.tostring(self.table._tbl.tr_lst[0], method='c14n'))
-            self.assertLessEqual(table_shape.top + table_shape.height, 455 * 12700)
+            self.assertLessEqual(table_shape.top + table_shape.height, self.table_bottom)
+            self.assertLess(table_shape.top + table_shape.height, self.footer_top)
             self.assertLessEqual(len(table.rows), 6)
             for row in list(table.rows)[1:]:
                 for cell in row.cells:

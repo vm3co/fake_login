@@ -14,6 +14,7 @@ from backend.core.report_presentation_contract import (
     owner_from_authenticated_user,
 )
 from backend.core.report_presentation_generator import _validate_package
+from backend.core.report_presentation_template import TEMPLATE_VERSION
 from backend.core.report_runtime_contract import report_filename
 from backend.repository.report_storage_schema import (
     STORAGE_LOCK, report_download_leases as leases, report_files as files,
@@ -242,7 +243,7 @@ class ReportStorage:
         return 'cancel_requested' if state in ('processing', 'publishing') else state
 
     async def prepare_publish(self, worker, generated):
-        if generated.intermediate or generated.template_version != 'v1':
+        if generated.intermediate or generated.template_version != TEMPLATE_VERSION:
             raise StorageError('invalid_artifact')
         content = generated.content
         if len(content) > self.limits.owner_storage_bytes:

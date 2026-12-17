@@ -26,13 +26,16 @@ const labels = {
   start_date: "開始日期", end_date: "結束日期", mtmpl_count: "測試信件數量",
   person_count: "受測人數", total_mail_count: "總信件數", mail_rows: "測試郵件清單",
   percentage: "百分比", numerator: "分子", denominator: "分母",
-  access: "信件開啟", click: "連結點選", file: "附件開啟"
+  access: "信件開啟", click: "連結點選", file: "附件開啟",
+  final: "結論頁：最常被開啟信件的郵件種類"
 };
 const reasons = {
   empty: "內容空白", not_found: "未找到來源", placeholder: "尚未填寫", ambiguous: "無法唯一判定來源",
   unsupported: "無法擷取此物件", unsupported_object: "不支援的物件", missing_header: "缺少欄位標題",
   external_image: "圖片為外部連結", unsupported_image: "圖片格式不支援",
-  ambiguous_structure: "來源結構無法唯一判定", unsupported_structure: "無法擷取來源結構", empty_row: "資料列空白"
+  ambiguous_structure: "來源結構無法唯一判定", unsupported_structure: "無法擷取來源結構", empty_row: "資料列空白",
+  mail_mismatch: "開啟統計表的信件與郵件清單對不上", invalid_number: "開啟統計表的數字無法辨識",
+  no_opens: "沒有任何信件被開啟", category_missing: "對應的郵件種類空白", mail_rows_unavailable: "郵件清單無法擷取"
 };
 
 function targetLabel(target) {

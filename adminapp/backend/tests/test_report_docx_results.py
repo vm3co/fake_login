@@ -12,8 +12,48 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from backend.core.report_docx_parser import parse_docx, parse_report_docx, DocumentError
 from backend.core.report_docx_results import FIGURE_TITLES
-from backend.core.report_presentation_contract import DEFAULT_LIMITS, require_confirmation, MissingConfirmation
+from backend.core.report_presentation_contract import DEFAULT_LIMITS, require_confirmation, MissingConfirmation, MissingItem
 from backend.tests.test_report_docx_parser import synthetic_document, document_bytes, rewrite_package
+
+
+OPENING_TABLE_CAPTION = '各單位信件開啟之統計表'
+
+
+def _mail_table(document):
+    return next(table for table in document.tables if table.rows and table.rows[0].cells[0].text == '郵件')
+
+
+def _opening_table_element(document, numbers, counts):
+    counts = [str(count) for count in counts]
+    table = document.add_table(rows=3, cols=len(numbers) + 3)
+    rows = (['單位', '信件數', *numbers, '開啟次數'],
+            ['A', str(len(numbers)), *counts, ''],
+            ['總計', str(len(numbers)), *counts, ''])
+    for row, values in zip(table.rows, rows):
+        for cell, value in zip(row.cells, values):
+            cell.text = value
+    return table
+
+
+def add_opening_table(document, counts=None, numbers=None):
+    """依目前郵件清單加上「各單位信件開啟之統計表」；預設第一封信開啟次數最多。"""
+    numbers = numbers or [row.cells[0].text for row in _mail_table(document).rows[1:]]
+    counts = counts if counts is not None else [3] + [1] * (len(numbers) - 1)
+    document.add_heading('各單位開啟測試信件之次數統計', level=2)
+    document.add_paragraph(OPENING_TABLE_CAPTION)
+    return _opening_table_element(document, numbers, counts)
+
+
+def refresh_opening_table(document, counts=None):
+    """郵件清單改變後，在原位置重建開啟統計表。"""
+    old = next(table for table in document.tables
+               if table.rows and [cell.text for cell in table.rows[0].cells][:2] == ['單位', '信件數'])
+    numbers = [row.cells[0].text for row in _mail_table(document).rows[1:]]
+    counts = counts if counts is not None else [3] + [1] * (len(numbers) - 1)
+    new = _opening_table_element(document, numbers, counts)
+    old._tbl.addnext(new._tbl)
+    old._tbl.getparent().remove(old._tbl)
+    return new
 
 
 def add_statistics(document):
@@ -30,6 +70,7 @@ def add_statistics(document):
         '其中9封測試信件曾經被受測者開啟，計總測試信件之36%；'
         '其中6封測試信件內連結曾經被受測者點選，計總測試信件之24%；'
         '其中4封測試信件內附件曾經被受測者開啟，計總測試信件之16%。')
+    add_opening_table(document)
 
 
 def add_figures(document):
@@ -461,3 +502,107 @@ class FigureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing_confirmation_required'):
             require_confirmation(report, None)
         require_confirmation(report, MissingConfirmation(report.source_sha256, report.parse_revision, report.missing_items, True))
+
+SAMPLE_CATEGORIES = ('金融財經', '廣告', '3C科技', '體育文教', '公務相關')
+SAMPLE_NUMBERS = ('信件一', '信件二', '信件三', '信件四', '信件五')
+
+
+def final_document(counts=(2, 1, 1, 2, 3), categories=SAMPLE_CATEGORIES, numbers=SAMPLE_NUMBERS,
+                   table_numbers=None, opening=True):
+    document = synthetic_document()
+    mail = document.tables[2]
+    mail._tbl.remove(mail.rows[1]._tr)
+    for number, category in zip(numbers, categories):
+        for cell, value in zip(mail.add_row().cells, (number, category, f'{number} 主旨', 'sender@example.invalid', '')):
+            cell.text = value
+    for heading, action in (('信件開啟誘騙成功率', '開啟測試信件'), ('連結點選誘騙成功率', '點選測試信件內連結'),
+                            ('附件開啟誘騙成功率', '開啟測試信件內附件')):
+        document.add_heading(heading, level=2)
+        document.add_paragraph(f'本次受測人數總計5人，其中{action}之受測者共計有3人，誘騙成功比率為60%。')
+    document.add_heading('信件開啟、連結點選及附件開啟統計', level=2)
+    document.add_paragraph(
+        '本次電子郵件警覺性測試作業共有5個受測者，並且發送出25封測試信件。'
+        '其中9封測試信件曾經被受測者開啟，計總測試信件之36%；'
+        '其中6封測試信件內連結曾經被受測者點選，計總測試信件之24%；'
+        '其中4封測試信件內附件曾經被受測者開啟，計總測試信件之16%。')
+    if opening:
+        add_opening_table(document, list(counts), list(table_numbers or numbers))
+    add_figures(document)
+    return document
+
+
+def final_of(document):
+    report = parse_report_docx(document_bytes(document))
+    missing = [item for item in report.missing_items if item.target == 'final']
+    return report.values['final'].text, missing, report
+
+
+class FinalCategoryTests(unittest.TestCase):
+    """[final]：唯一核准的數值例外，只比較開啟統計表總計列大小並取最大值。"""
+
+    def test_highest_mail_category_from_opening_total_row(self):
+        text, missing, report = final_of(final_document())
+        self.assertEqual(text, '公務相關')
+        self.assertEqual(missing, [])
+        self.assertEqual(report.missing_items, ())
+        self.assertRegex(report.source_locations['final'], r'^table\.\d+\.total$')
+
+    def test_ties_list_distinct_categories_in_mail_list_order(self):
+        self.assertEqual(final_of(final_document(counts=(3, 1, 1, 3, 0)))[0], '金融財經、體育文教')
+        repeated = final_document(counts=(2, 2, 2), categories=('公務相關', '廣告', '公務相關'),
+                                  numbers=SAMPLE_NUMBERS[:3])
+        self.assertEqual(final_of(repeated)[0], '公務相關、廣告')
+        # 表格欄位順序為信件五→信件一；並列的信件五、信件一仍依郵件清單順序輸出。
+        reordered = final_document(counts=(3, 0, 1, 1, 3), table_numbers=tuple(reversed(SAMPLE_NUMBERS)))
+        self.assertEqual(final_of(reordered)[0], '金融財經、公務相關')
+
+    def test_number_formats_are_compared_without_calculation(self):
+        self.assertEqual(final_of(final_document(counts=('１２', '1,200', '0', '5', '9')))[0], '廣告')
+        self.assertEqual(final_of(final_document(counts=('3次', 1, 1, 1, 1)))[1], [MissingItem('final', 'invalid_number')])
+        self.assertEqual(final_of(final_document(counts=(' ', 1, 1, 1, 1)))[1], [MissingItem('final', 'empty')])
+
+    def test_no_opens_or_unusable_sources_become_missing(self):
+        for name, document, reason in (
+            ('all zero', final_document(counts=(0, 0, 0, 0, 0)), 'no_opens'),
+            ('no table', final_document(opening=False), 'not_found'),
+            ('unknown mail', final_document(table_numbers=('信件一', '信件二', '信件三', '信件四', '信件六')), 'mail_mismatch'),
+            ('fewer columns', final_document(counts=(1, 2), table_numbers=SAMPLE_NUMBERS[:2]), 'mail_mismatch'),
+            ('blank category', final_document(counts=(1, 1, 1, 1, 3), categories=('a', 'b', 'c', 'd', ' ')), 'category_missing'),
+        ):
+            with self.subTest(name):
+                text, missing, report = final_of(document)
+                self.assertIsNone(text)
+                self.assertEqual(missing, [MissingItem('final', reason)])
+                self.assertIsNone(report.values['final'].text)
+
+    def test_total_row_must_be_unique(self):
+        document = final_document()
+        table = document.tables[-1]
+        table._tbl.remove(table.rows[2]._tr)
+        self.assertEqual(final_of(document)[1], [MissingItem('final', 'not_found')])
+        document = final_document()
+        table = document.tables[-1]
+        table._tbl.append(copy.deepcopy(table.rows[2]._tr))
+        self.assertEqual(final_of(document)[1], [MissingItem('final', 'ambiguous')])
+
+    def test_click_and_attachment_tables_are_not_used(self):
+        document = final_document(counts=(1, 1, 1, 1, 3))
+        for caption, last in (('各單位連結點選次數統計表', '點選次數'), ('各單位附件開啟次數統計表', '開啟附件次數')):
+            document.add_paragraph(caption)
+            table = document.add_table(rows=2, cols=8)
+            for row, values in zip(table.rows, (['單位', '信件數', *SAMPLE_NUMBERS, last],
+                                                ['總計', '5', '9', '0', '0', '0', '0', '9'])):
+                for cell, value in zip(row.cells, values):
+                    cell.text = value
+        self.assertEqual(final_of(document)[0], '公務相關')
+
+    def test_duplicate_opening_tables_need_caption_to_decide(self):
+        document = final_document(counts=(1, 1, 1, 1, 3))
+        table = document.add_table(rows=2, cols=8)
+        for row, values in zip(table.rows, (['單位', '信件數', *SAMPLE_NUMBERS, '開啟次數'],
+                                            ['總計', '5', '9', '0', '0', '0', '0', '9'])):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        self.assertEqual(final_of(document)[0], '公務相關')
+        document.paragraphs[-1].text = OPENING_TABLE_CAPTION
+        self.assertEqual(final_of(document)[1], [MissingItem('final', 'ambiguous')])
